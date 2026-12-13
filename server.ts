@@ -1,0 +1,53 @@
+import http from 'node:http';
+import { WebSocket, WebSocketServer } from 'ws';
+import { createApiApp } from './src/server/createApiApp.ts';
+import { allowsOrigin, verifyOwner } from './src/server/ownerAuth.ts';
+import { whatsappManager } from './src/server/whatsappService.ts';
+
+const server = http.createServer(createApiApp());
+const wss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', async (req, socket, head) => {
+  const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+  const [protocol, token] = (req.headers['sec-websocket-protocol'] || '').split(',').map((value) => value.trim());
+  const allowed = pathname === '/ws/whatsapp' && protocol === 'pulse-flow'
+    && allowsOrigin(req.headers.origin) && await verifyOwner(token);
+  if (!allowed || socket.destroyed) {
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws));
+});
+
+wss.on('connection', (ws: WebSocket) => {
+  for (const session of whatsappManager.listSessions()) {
+    ws.send(JSON.stringify({ type: 'session_update', session }));
+  }
+  const unsubscribe = whatsappManager.subscribe((event) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(event));
+  });
+  ws.on('error', () => ws.terminate());
+  ws.once('close', unsubscribe);
+});
+
+const heartbeats = new WeakSet<WebSocket>();
+const heartbeatTimer = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (heartbeats.has(ws)) {
+      ws.terminate();
+      continue;
+    }
+    heartbeats.add(ws);
+    ws.ping();
+  }
+}, 30_000);
+heartbeatTimer.unref();
+wss.on('connection', (ws: WebSocket) => ws.on('pong', () => heartbeats.delete(ws)));
+
+const port = Number(process.env.PORT || 3000);
+server.listen(port, '0.0.0.0', () => {
+  console.log(`Pulse Flow API listening on port ${port}`);
+  void whatsappManager.restorePersistedSessions().catch((error) => {
+    console.error('Could not restore WhatsApp sessions:', error);
+  });
+});
