@@ -1,3 +1,4 @@
+import { readWorkspace, writeWorkspace } from './workspaceStore.ts';
 import express, { type Express, type Request, type Response } from 'express';
 import {
   personalizeLeadOutreach,
@@ -50,6 +51,25 @@ export function createApiApp(): Express {
       if (allowed) next();
       else res.status(401).json({ error: 'Sign in as the workspace owner' });
     });
+  });
+
+  app.post('/api/workspace/:action', async (req, res) => {
+    const uid = process.env.FIREBASE_OWNER_UID!;
+    try {
+      if (req.params.action === 'read') {
+        res.json(await readWorkspace(uid, req.body ?? {}));
+      } else if (req.params.action === 'write') {
+        await writeWorkspace(uid, req.body);
+        res.json({ ok: true });
+      } else {
+        res.sendStatus(404);
+      }
+    } catch (error) {
+      if (!(error instanceof TypeError)) console.error('Workspace storage operation failed');
+      res.status(error instanceof TypeError ? 400 : 503).json({
+        error: error instanceof TypeError ? error.message : 'Workspace storage is unavailable',
+      });
+    }
   });
 
   app.get('/api/whatsapp/sessions', async (req, res) => {
