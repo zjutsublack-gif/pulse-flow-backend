@@ -1,4 +1,4 @@
-import { readWorkspace, writeWorkspace } from './workspaceStore.ts';
+import { readWorkspace, writeWorkspace, workspacePool } from './workspaceStore.ts';
 import express, { type Express, type Request, type Response } from 'express';
 import {
   personalizeLeadOutreach,
@@ -58,6 +58,18 @@ export function createApiApp(): Express {
     try {
       if (req.params.action === 'read') {
         res.json(await readWorkspace(uid, req.body ?? {}));
+      } else if (req.params.action === 'counts') {
+        const db = await workspacePool();
+        const result = await db.query(
+          'SELECT collection, count(*)::integer AS count FROM workspace_records WHERE uid=$1 GROUP BY collection', [uid],
+        );
+        res.json(Object.fromEntries(result.rows.map((row) => [row.collection, row.count])));
+      } else if (req.params.action === 'import') {
+        if (!Array.isArray(req.body) || req.body.some((item) => item?.kind !== 'set' || item.merge)) {
+          throw new TypeError('Migration accepts full records only');
+        }
+        await writeWorkspace(uid, req.body, true);
+        res.json({ ok: true });
       } else if (req.params.action === 'write') {
         await writeWorkspace(uid, req.body);
         res.json({ ok: true });
