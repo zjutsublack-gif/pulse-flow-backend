@@ -53,6 +53,9 @@ export async function sendGmailMessage(params: {
   threadId?: string;
   inReplyTo?: string;
 }): Promise<{ id: string; threadId: string }> {
+  if ([params.fromEmail, params.toEmail, params.subject, params.inReplyTo || ''].some((value) => /[\r\n]/.test(value))) {
+    throw new Error('Email headers cannot contain line breaks');
+  }
   const headers = [
     `From: ${params.fromEmail}`,
     `To: ${params.toEmail}`,
@@ -75,6 +78,7 @@ export async function sendGmailMessage(params: {
 
   const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
     method: 'POST',
+    signal: AbortSignal.timeout(20_000),
     headers: {
       Authorization: `Bearer ${params.accessToken}`,
       'Content-Type': 'application/json',

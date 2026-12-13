@@ -35,3 +35,17 @@ Before enabling PostgreSQL in Vercel, copy the existing workspace. Run the migra
 4. Firebase sign-in and in-memory Gmail access tokens are retained. Campaign timers still run in the signed-in browser tab.
 
 Once PostgreSQL receives new writes, reconcile them before switching back to Firestore.
+
+## Background Gmail campaigns
+
+Pulse Flow queues Gmail campaign deliveries in PostgreSQL. The Railway process sends them even when the frontend closes. It pauses on missing authorization, depleted sender capacity, or an unconfirmed provider response. A send interrupted during dispatch is never replayed automatically.
+
+Create a Google OAuth **Web application** client in the Gmail API project with this exact authorized redirect URI:
+
+```
+https://pulse-flow-backend-production.up.railway.app/api/gmail/background/callback
+```
+
+Set `GMAIL_OAUTH_CLIENT_ID`, `GMAIL_OAUTH_CLIENT_SECRET`, and `GMAIL_OAUTH_REDIRECT_URI` on Railway. Set `GMAIL_TOKEN_ENCRYPTION_KEY` to a persistent random 32-byte value expressed as 64 hexadecimal characters. Generate it with `openssl rand -hex 32` and store it in Railway Variables. Rotating that key requires reconnecting sender accounts. Keep it separate from the database and out of Git.
+
+In Pulse Flow, use **Accounts → Gmail → Enable background sending** for each sender. This consent uses Google account identity and `gmail.send`. Test-mode OAuth grants can expire, and the selected Google accounts must be approved test users. Browser authorization is still used for inbox sync and direct replies.

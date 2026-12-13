@@ -1,3 +1,5 @@
+import { campaignPool, completeGmailAuthorization, gmailAuthorizationUrl } from './campaignOAuth.ts';
+import { setGmailCampaignStatus, startGmailCampaign } from './gmailCampaigns.ts';
 import compression from 'compression';
 import { readWorkspace, writeWorkspace, workspacePool } from './workspaceStore.ts';
 import express, { type Express, type Request, type Response } from 'express';
@@ -44,6 +46,23 @@ export function createApiApp(): Express {
     });
   });
 
+  app.get('/api/gmail/background/callback', async (req, res) => {
+    const origin = (process.env.FRONTEND_ORIGINS || '').split(',')[0]?.trim();
+    if (!origin) return res.sendStatus(503);
+    const destination = new URL('/', origin);
+    destination.searchParams.set('view', 'gmail-accounts');
+    try {
+      if (typeof req.query.state !== 'string' || typeof req.query.code !== 'string') {
+        throw new Error('Google authorization was not completed');
+      }
+      await completeGmailAuthorization(req.query.state, req.query.code);
+      destination.searchParams.set('gmailBackground', 'connected');
+    } catch {
+      destination.searchParams.set('gmailBackground', 'failed');
+    }
+    res.set('Cache-Control', 'no-store').redirect(303, destination.toString());
+  });
+
   app.use('/api', (req, res, next) => {
     if (!allowsOrigin(req.headers.origin)) {
       res.status(403).json({ error: 'Origin is not authorized' });
@@ -83,6 +102,57 @@ export function createApiApp(): Express {
       res.status(error instanceof TypeError ? 400 : 503).json({
         error: error instanceof TypeError ? error.message : 'Workspace storage is unavailable',
       });
+    }
+  });
+
+  app.get('/api/gmail/background/accounts', async (_req, res) => {
+    try {
+      const db = await campaignPool();
+      const result = await db.query(`
+        SELECT g.account_id FROM gmail_campaign_credentials g JOIN workspace_records a
+        ON a.uid=g.uid AND a.collection='senderAccounts' AND a.id=g.account_id
+          AND lower(a.data->>'identifier')=g.email WHERE g.uid=$1
+      `, [process.env.FIREBASE_OWNER_UID]);
+      res.set('Cache-Control', 'no-store').json({ accountIds: result.rows.map((row) => row.account_id) });
+    } catch {
+      res.status(503).json({ error: 'Background Gmail accounts could not load' });
+    }
+  });
+
+  app.post('/api/gmail/background/authorize', async (req, res) => {
+    try {
+      if (typeof req.body?.accountId !== 'string') throw new Error('Choose a Gmail sender');
+      const url = await gmailAuthorizationUrl(process.env.FIREBASE_OWNER_UID!, req.body.accountId);
+      res.set('Cache-Control', 'no-store').json({ url });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Could not authorize Gmail' });
+    }
+  });
+
+  app.post('/api/gmail/background/disconnect', async (req, res) => {
+    try {
+      const db = await campaignPool();
+      await db.query('DELETE FROM gmail_campaign_credentials WHERE uid=$1 AND account_id=$2',
+        [process.env.FIREBASE_OWNER_UID, req.body?.accountId]);
+      res.json({ ok: true });
+    } catch {
+      res.status(503).json({ error: 'Background Gmail authorization could not be removed' });
+    }
+  });
+
+  app.post('/api/gmail/campaigns', async (req, res) => {
+    try {
+      res.status(201).json(await startGmailCampaign(process.env.FIREBASE_OWNER_UID!, req.body));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Could not queue Gmail campaign' });
+    }
+  });
+
+  app.post('/api/gmail/campaigns/:id/status', async (req, res) => {
+    try {
+      res.json(await setGmailCampaignStatus(process.env.FIREBASE_OWNER_UID!, req.params.id, req.body?.status));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Could not update Gmail campaign' });
     }
   });
 
