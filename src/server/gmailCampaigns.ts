@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { campaignAccessToken, campaignPool } from './campaignOAuth.ts';
+import { campaignAccessToken, campaignPool, GmailGrantExpired } from './campaignOAuth.ts';
 import { sendGmailMessage } from './gmailService.ts';
 
 const validAddress = (value: unknown): value is string =>
@@ -167,9 +167,12 @@ export async function dispatchGmailCampaigns(deliver = sendGmailMessage, accessT
       let token: string;
       try {
         token = await accessToken(uid,sender.id,sender.token);
-      } catch {
-        await client.query('DELETE FROM gmail_campaign_credentials WHERE uid=$1 AND account_id=$2 AND token=$3',[uid,sender.id,sender.token]);
-        await patchCampaign(client,uid,id,{ status:'PAUSED',workerNotice:`Reconnect ${sender.email} to resume.` });
+      } catch (error) {
+        if (error instanceof GmailGrantExpired) {
+          await client.query('DELETE FROM gmail_campaign_credentials WHERE uid=$1 AND account_id=$2 AND token=$3',[uid,sender.id,sender.token]);
+        }
+        await patchCampaign(client,uid,id,{ status:'PAUSED',workerNotice: error instanceof GmailGrantExpired
+          ? `Reconnect ${sender.email} to resume.` : 'Google authorization is unavailable. Resume when Google access is restored.' });
         continue;
       }
 

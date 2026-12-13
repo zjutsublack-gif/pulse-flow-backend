@@ -1,7 +1,8 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { workspacePool } from './workspaceStore.ts';
 
 const scope = 'https://www.googleapis.com/auth/gmail.send';
+const readScope = 'https://www.googleapis.com/auth/gmail.readonly';
 function settings() {
   const { GMAIL_OAUTH_CLIENT_ID, GMAIL_OAUTH_CLIENT_SECRET, GMAIL_OAUTH_REDIRECT_URI, GMAIL_TOKEN_ENCRYPTION_KEY } = process.env;
   if (!GMAIL_OAUTH_CLIENT_ID || !GMAIL_OAUTH_CLIENT_SECRET || !GMAIL_OAUTH_REDIRECT_URI ||
@@ -14,11 +15,17 @@ function settings() {
   };
 }
 
+export class GmailGrantExpired extends Error {}
+
 async function tokenRequest(params: Record<string, string>) {
   const response = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST', body: new URLSearchParams(params), signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok) throw new Error('Google authorization failed. Reconnect the Gmail sender.');
+  if (!response.ok) {
+    const detail = await response.json().catch(() => ({}));
+    if (detail.error === 'invalid_grant') throw new GmailGrantExpired('Google authorization expired or was revoked. Reconnect Gmail in Accounts.');
+    throw new Error('Google authorization is temporarily unavailable or misconfigured.');
+  }
   return response.json();
 }
 
@@ -33,6 +40,7 @@ export async function campaignPool() {
       uid text NOT NULL, account_id text NOT NULL, email text NOT NULL, token text NOT NULL,
       PRIMARY KEY(uid, account_id)
     );
+    ALTER TABLE gmail_campaign_credentials ADD COLUMN IF NOT EXISTS can_read boolean NOT NULL DEFAULT false;
     CREATE TABLE IF NOT EXISTS gmail_campaign_runs (
       uid text NOT NULL, id text NOT NULL, next_at timestamptz NOT NULL DEFAULT now(),
       PRIMARY KEY(uid, id)
@@ -60,7 +68,7 @@ export async function gmailAuthorizationUrl(uid: string, accountId: string) {
     [uid, accountId],
   );
   const email = result.rows[0]?.email;
-  if (!email) throw new Error('Gmail sender account not found');
+  if (accountId && !email) throw new Error('Gmail sender account not found');
   const state = randomBytes(32).toString('base64url');
   const verifier = randomBytes(32).toString('base64url');
   await pool.query('DELETE FROM gmail_campaign_oauth_state WHERE expires_at < now()');
@@ -71,8 +79,8 @@ export async function gmailAuthorizationUrl(uid: string, accountId: string) {
   return 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
     client_id: config.client_id, redirect_uri: config.redirect_uri, response_type: 'code',
     state, code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
-    access_type: 'offline', prompt: 'consent select_account', login_hint: email,
-    scope: `openid email ${scope}`,
+    access_type: 'offline', prompt: 'consent select_account', ...(email ? { login_hint: email } : {}),
+    scope: `openid email profile ${scope} ${readScope}`,
   });
 }
 
@@ -93,22 +101,55 @@ export async function completeGmailAuthorization(state: string, code: string) {
   });
   if (!response.ok) throw new Error('Could not confirm the Gmail address');
   const profile = await response.json();
-  const sender = (await pool.query(
-    "SELECT data->>'identifier' AS email FROM workspace_records WHERE uid=$1 AND collection='senderAccounts' AND id=$2",
-    [entry.uid, entry.account_id],
-  )).rows[0];
-  if (!profile.email_verified || !sender?.email || profile.email.toLowerCase() !== sender.email.toLowerCase()) {
-    throw new Error('Choose the Google account that matches this Gmail sender');
+  if (!profile.email_verified || typeof profile.email !== 'string' || !profile.email.includes('@')) {
+    throw new Error('Could not confirm the Gmail address');
   }
-  const iv = randomBytes(12);
-  const cipher = createCipheriv('aes-256-gcm', config.key, iv);
-  cipher.setAAD(Buffer.from(JSON.stringify([entry.uid, entry.account_id])));
-  const encrypted = Buffer.concat([cipher.update(token.refresh_token, 'utf8'), cipher.final()]);
-  const sealed = Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64url');
-  await pool.query(`
-    INSERT INTO gmail_campaign_credentials VALUES ($1,$2,$3,$4)
-    ON CONFLICT(uid, account_id) DO UPDATE SET email=EXCLUDED.email, token=EXCLUDED.token
-  `, [entry.uid, entry.account_id, profile.email.toLowerCase(), sealed]);
+  const email = profile.email.toLowerCase();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [entry.uid]);
+    const sender = (await client.query(`
+      SELECT id,data FROM workspace_records WHERE uid=$1 AND collection='senderAccounts'
+        AND data->>'channel'='GMAIL' AND lower(data->>'identifier')=$2
+        AND ($3='' OR id=$3) ORDER BY id LIMIT 1
+    `, [entry.uid, email, entry.account_id])).rows[0];
+    if (entry.account_id && !sender) throw new Error('Choose the Google account that matches this Gmail sender');
+    const id = sender?.id || randomUUID();
+    const stamp = { seconds: Date.now() / 1000 };
+    const workspace = (await client.query(
+      "SELECT data FROM workspace_records WHERE uid=$1 AND collection='workspaceSettings' AND id=$1",
+      [entry.uid],
+    )).rows[0]?.data;
+    const data = {
+      id, ownerId: entry.uid, channel: 'GMAIL', identifier: email,
+      dailyLimit: Number(workspace?.gmailDailyCap) || 50, sentToday: 0, warmupEnabled: true, warmupDay: 1,
+      isActive: true, sessionId: '', lastSentAt: '', createdAt: stamp,
+      ...sender?.data,
+      displayName: String(profile.name || email).slice(0, 200),
+      photoUrl: typeof profile.picture === 'string' && profile.picture.startsWith('https://') ? profile.picture : '',
+      status: 'CONNECTED', updatedAt: stamp,
+    };
+    await client.query(`
+      INSERT INTO workspace_records VALUES ($1,'senderAccounts',$2,$3)
+      ON CONFLICT(uid,collection,id) DO UPDATE SET data=EXCLUDED.data
+    `, [entry.uid,id,data]);
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', config.key, iv);
+    cipher.setAAD(Buffer.from(JSON.stringify([entry.uid, id])));
+    const encrypted = Buffer.concat([cipher.update(token.refresh_token, 'utf8'), cipher.final()]);
+    const sealed = Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64url');
+    await client.query(`
+      INSERT INTO gmail_campaign_credentials (uid,account_id,email,token,can_read) VALUES ($1,$2,$3,$4,$5)
+      ON CONFLICT(uid,account_id) DO UPDATE SET email=EXCLUDED.email, token=EXCLUDED.token, can_read=EXCLUDED.can_read
+    `, [entry.uid, id, email, sealed, token.scope.split(' ').includes(readScope)]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function campaignAccessToken(uid: string, id: string, sealed: string): Promise<string> {
@@ -123,4 +164,26 @@ export async function campaignAccessToken(uid: string, id: string, sealed: strin
     refresh_token: refreshToken, grant_type: 'refresh_token',
   });
   return token.access_token;
+}
+
+
+export async function gmailSenderAccess(uid: string, accountId: unknown, readInbox = false) {
+  if (typeof accountId !== 'string' || !accountId) throw new Error('Choose a Gmail account in Accounts');
+  const db = await campaignPool();
+  const row = (await db.query(`
+    SELECT g.email,g.token,g.can_read FROM gmail_campaign_credentials g JOIN workspace_records a
+      ON a.uid=g.uid AND a.collection='senderAccounts' AND a.id=g.account_id
+      AND lower(a.data->>'identifier')=g.email
+    WHERE g.uid=$1 AND g.account_id=$2
+  `, [uid,accountId])).rows[0];
+  if (!row) throw new Error('Connect this Gmail account in Accounts');
+  if (readInbox && !row.can_read) throw new Error('Reconnect this Gmail account once in Accounts and allow inbox access');
+  try {
+    return { email: row.email, accessToken: await campaignAccessToken(uid,accountId,row.token) };
+  } catch (error) {
+    if (error instanceof GmailGrantExpired) {
+      await db.query('DELETE FROM gmail_campaign_credentials WHERE uid=$1 AND account_id=$2 AND token=$3', [uid,accountId,row.token]);
+    }
+    throw error;
+  }
 }

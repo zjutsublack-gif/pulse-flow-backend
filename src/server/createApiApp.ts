@@ -1,4 +1,4 @@
-import { campaignPool, completeGmailAuthorization, gmailAuthorizationUrl } from './campaignOAuth.ts';
+import { campaignPool, completeGmailAuthorization, gmailAuthorizationUrl, gmailSenderAccess } from './campaignOAuth.ts';
 import { setGmailCampaignStatus, startGmailCampaign } from './gmailCampaigns.ts';
 import compression from 'compression';
 import { readWorkspace, writeWorkspace, workspacePool } from './workspaceStore.ts';
@@ -8,7 +8,7 @@ import {
   suggestInboxReplies,
   classifyInboundReply,
 } from './aiService.ts';
-import { getGmailProfile, sendGmailMessage, listGmailMessages } from './gmailService.ts';
+import { sendGmailMessage, listGmailMessages } from './gmailService.ts';
 
 import { allowsOrigin, verifyOwner } from './ownerAuth.ts';
 
@@ -49,8 +49,7 @@ export function createApiApp(): Express {
   app.get('/api/gmail/background/callback', async (req, res) => {
     const origin = (process.env.FRONTEND_ORIGINS || '').split(',')[0]?.trim();
     if (!origin) return res.sendStatus(503);
-    const destination = new URL('/', origin);
-    destination.searchParams.set('view', 'gmail-accounts');
+    const destination = new URL('/gmail-connect-result', origin);
     try {
       if (typeof req.query.state !== 'string' || typeof req.query.code !== 'string') {
         throw new Error('Google authorization was not completed');
@@ -109,11 +108,11 @@ export function createApiApp(): Express {
     try {
       const db = await campaignPool();
       const result = await db.query(`
-        SELECT g.account_id FROM gmail_campaign_credentials g JOIN workspace_records a
+        SELECT g.account_id,g.can_read FROM gmail_campaign_credentials g JOIN workspace_records a
         ON a.uid=g.uid AND a.collection='senderAccounts' AND a.id=g.account_id
           AND lower(a.data->>'identifier')=g.email WHERE g.uid=$1
       `, [process.env.FIREBASE_OWNER_UID]);
-      res.set('Cache-Control', 'no-store').json({ accountIds: result.rows.map((row) => row.account_id) });
+      res.set('Cache-Control', 'no-store').json({ accountIds: result.rows.map((row) => row.account_id), inboxAccountIds: result.rows.filter((row) => row.can_read).map((row) => row.account_id) });
     } catch {
       res.status(503).json({ error: 'Background Gmail accounts could not load' });
     }
@@ -121,8 +120,9 @@ export function createApiApp(): Express {
 
   app.post('/api/gmail/background/authorize', async (req, res) => {
     try {
-      if (typeof req.body?.accountId !== 'string') throw new Error('Choose a Gmail sender');
-      const url = await gmailAuthorizationUrl(process.env.FIREBASE_OWNER_UID!, req.body.accountId);
+      const accountId = req.body?.accountId ?? '';
+      if (typeof accountId !== 'string') throw new Error('Choose a Gmail sender');
+      const url = await gmailAuthorizationUrl(process.env.FIREBASE_OWNER_UID!, accountId);
       res.set('Cache-Control', 'no-store').json({ url });
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Could not authorize Gmail' });
@@ -212,63 +212,28 @@ export function createApiApp(): Express {
     }
   });
 
-  // --- Gmail API Routes (Bearer Access Token from Client OAuth) ---
-  app.get('/api/gmail/profile', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Missing Bearer OAuth token' });
-      return;
-    }
-    try {
-      const profile = await getGmailProfile(authHeader.slice(7));
-      res.json(profile);
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Gmail profile error' });
-    }
-  });
-
   app.get('/api/gmail/inbox', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Missing Bearer OAuth token' });
-      return;
-    }
     try {
-      const maxResults = Number(req.query.maxResults || 20);
-      const messages = await listGmailMessages(authHeader.slice(7), maxResults);
-      res.json({ messages });
+      const maxResults = Math.max(1, Math.min(100, Number(req.query.maxResults) || 20));
+      const credentials = await gmailSenderAccess(process.env.FIREBASE_OWNER_UID!, req.query.accountId, true);
+      const messages = await listGmailMessages(credentials.accessToken, maxResults);
+      res.set('Cache-Control', 'no-store').json({ messages });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Gmail inbox sync error' });
     }
   });
 
   app.post('/api/gmail/send', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader?.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Missing Bearer OAuth token' });
-      return;
-    }
     try {
-      const { fromEmail, toEmail, subject, body, threadId, inReplyTo } = req.body as {
-        fromEmail: string;
-        toEmail: string;
-        subject: string;
-        body: string;
-        threadId?: string;
-        inReplyTo?: string;
-      };
-      if (!fromEmail || !toEmail || !body) {
-        res.status(400).json({ error: 'fromEmail, toEmail, and body are required.' });
+      const { accountId, toEmail, subject, body, threadId, inReplyTo } = req.body;
+      if (typeof toEmail !== 'string' || typeof body !== 'string' || !toEmail || !body) {
+        res.status(400).json({ error: 'A recipient and message body are required.' });
         return;
       }
+      const credentials = await gmailSenderAccess(process.env.FIREBASE_OWNER_UID!, accountId);
       const result = await sendGmailMessage({
-        accessToken: authHeader.slice(7),
-        fromEmail,
-        toEmail,
-        subject: subject || 'Following up',
-        body,
-        threadId,
-        inReplyTo,
+        accessToken: credentials.accessToken, fromEmail: credentials.email, toEmail,
+        subject: subject || 'Following up', body, threadId, inReplyTo,
       });
       res.json(result);
     } catch (err) {

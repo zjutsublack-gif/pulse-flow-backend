@@ -32,7 +32,7 @@ Before enabling PostgreSQL in Vercel, copy the existing workspace. Run the migra
 1. Run `node scripts/migrate-firestore.ts` to preview source counts.
 2. Pause edits and sending, then run `node scripts/migrate-firestore.ts --apply` against an empty destination for this workspace. Interrupted copies can be retried while Firestore remains unchanged. The script preserves IDs, expands lead chunks into individual rows, checks destination counts, and leaves Firestore intact.
 3. Set `VITE_WORKSPACE_STORAGE=postgres` in Vercel production and redeploy. Check sign-in, lead counts, a test import, campaign settings, and inbox history before resuming sending. The default build keeps using Firestore until cutover.
-4. Firebase sign-in and in-memory Gmail access tokens are retained. Campaign timers still run in the signed-in browser tab.
+4. Firebase sign-in is retained. WhatsApp campaign timers still run in the signed-in browser tab.
 
 Once PostgreSQL receives new writes, reconcile them before switching back to Firestore.
 
@@ -48,4 +48,4 @@ https://pulse-flow-backend-production.up.railway.app/api/gmail/background/callba
 
 Set `GMAIL_OAUTH_CLIENT_ID`, `GMAIL_OAUTH_CLIENT_SECRET`, and `GMAIL_OAUTH_REDIRECT_URI` on Railway. Set `GMAIL_TOKEN_ENCRYPTION_KEY` to a persistent random 32-byte value expressed as 64 hexadecimal characters. Generate it with `openssl rand -hex 32` and store it in Railway Variables. Rotating that key requires reconnecting sender accounts. Keep it separate from the database and out of Git.
 
-In Pulse Flow, use **Accounts → Gmail → Enable background sending** for each sender. This consent uses Google account identity and `gmail.send`. Test-mode OAuth grants can expire, and the selected Google accounts must be approved test users. Browser authorization is still used for inbox sync and direct replies.
+In Pulse Flow, use **Accounts → Gmail → Connect Gmail Account** for each sender. This consent covers Google account identity, `gmail.send`, and `gmail.readonly` for inbox sync. Test-mode OAuth grants can expire, and the selected Google accounts must be approved test users. The backend refreshes access for campaigns, direct messages, and inbox sync. Previously connected send-only accounts can grant inbox access once from Accounts.
