@@ -1,3 +1,4 @@
+import compression from 'compression';
 import { readWorkspace, writeWorkspace, workspacePool } from './workspaceStore.ts';
 import express, { type Express, type Request, type Response } from 'express';
 import {
@@ -16,6 +17,7 @@ async function getWhatsappManager() {
 
 export function createApiApp(): Express {
   const app = express();
+  app.use(compression({ threshold: 1024 }));
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && allowsOrigin(origin)) {
