@@ -272,3 +272,51 @@ export function startGmailWorker() {
   }, 500);
   timer.unref();
 }
+
+export async function deleteScheduledCampaign(uid: string, id: string) {
+  const db = await campaignPool();
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      "SELECT 1 FROM workspace_records WHERE uid=$1 AND collection='campaigns' AND id=$2 FOR UPDATE",
+      [uid, id],
+    );
+    const active = await client.query(
+      "SELECT 1 FROM gmail_campaign_jobs WHERE uid=$1 AND campaign_id=$2 AND status='SENDING' LIMIT 1",
+      [uid, id],
+    );
+    if (active.rowCount) throw new Error('An email is being sent. Pause the campaign and try again after it finishes.');
+    await client.query('DELETE FROM gmail_campaign_jobs WHERE uid=$1 AND campaign_id=$2', [uid, id]);
+    await client.query('DELETE FROM gmail_campaign_runs WHERE uid=$1 AND id=$2', [uid, id]);
+    await client.query("DELETE FROM workspace_records WHERE uid=$1 AND collection='campaigns' AND id=$2", [uid, id]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function withLiveWhatsAppCampaign<T>(uid: string, id: string, send: () => Promise<T>): Promise<T> {
+  const db = await campaignPool();
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(`
+      SELECT 1 FROM workspace_records
+      WHERE uid=$1 AND collection='campaigns' AND id=$2 AND data->>'channel'='WHATSAPP'
+        AND data->>'status'='LIVE' FOR UPDATE
+    `, [uid,id]);
+    if (!result.rowCount) throw new Error('This campaign is no longer live');
+    const message = await send();
+    await client.query('COMMIT');
+    return message;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}

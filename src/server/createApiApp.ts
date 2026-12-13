@@ -1,5 +1,5 @@
 import { campaignPool, completeGmailAuthorization, gmailAuthorizationUrl, gmailSenderAccess } from './campaignOAuth.ts';
-import { setGmailCampaignStatus, startGmailCampaign } from './gmailCampaigns.ts';
+import { setGmailCampaignStatus, startGmailCampaign, deleteScheduledCampaign, withLiveWhatsAppCampaign } from './gmailCampaigns.ts';
 import compression from 'compression';
 import { readWorkspace, writeWorkspace, workspacePool } from './workspaceStore.ts';
 import express, { type Express, type Request, type Response } from 'express';
@@ -156,6 +156,15 @@ export function createApiApp(): Express {
     }
   });
 
+  app.post('/api/campaigns/:id/delete', async (req, res) => {
+    try {
+      await deleteScheduledCampaign(process.env.FIREBASE_OWNER_UID!, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(409).json({ error: err instanceof Error ? err.message : 'Campaign deletion failed' });
+    }
+  });
+
   app.get('/api/whatsapp/sessions', async (req, res) => {
     const mgr = await getWhatsappManager();
     res.json({ sessions: mgr.listSessions() });
@@ -185,17 +194,21 @@ export function createApiApp(): Express {
 
   app.post('/api/whatsapp/send', async (req, res) => {
     try {
-      const { sessionId, toPhoneE164, text } = req.body as {
+      const { sessionId, toPhoneE164, text, campaignId } = req.body as {
         sessionId: string;
         toPhoneE164: string;
         text: string;
+        campaignId?: string;
       };
       if (!sessionId || !toPhoneE164 || !text) {
         res.status(400).json({ error: 'sessionId, toPhoneE164, and text are required.' });
         return;
       }
       const mgr = await getWhatsappManager();
-      const result = await mgr.sendMessage({ sessionId, toPhoneE164, text });
+      const send = () => mgr.sendMessage({ sessionId, toPhoneE164, text });
+      const result = campaignId
+        ? await withLiveWhatsAppCampaign(process.env.FIREBASE_OWNER_UID!, campaignId, send)
+        : await send();
       res.json(result);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'WhatsApp send failed' });
