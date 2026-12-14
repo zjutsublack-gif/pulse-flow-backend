@@ -3,30 +3,39 @@ import { startWhatsAppCampaignWorker } from './src/server/whatsappCampaigns.ts';
 import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createApiApp } from './src/server/createApiApp.ts';
-import { allowsOrigin, verifyOwner } from './src/server/ownerAuth.ts';
+import { allowsOrigin, verifyUser } from './src/server/ownerAuth.ts';
 import { whatsappManager } from './src/server/whatsappService.ts';
 
 const server = http.createServer(createApiApp());
 const wss = new WebSocketServer({ noServer: true });
+/** Each socket is bound to the uid that completed the handshake. */
+const socketOwners = new WeakMap<WebSocket, string>();
 
 server.on('upgrade', async (req, socket, head) => {
   const pathname = new URL(req.url || '/', 'http://localhost').pathname;
   const [protocol, token] = (req.headers['sec-websocket-protocol'] || '').split(',').map((value) => value.trim());
-  const allowed = pathname === '/ws/whatsapp' && protocol === 'pulse-flow'
-    && allowsOrigin(req.headers.origin) && await verifyOwner(token);
+  const uid = pathname === '/ws/whatsapp' && protocol === 'pulse-flow' && allowsOrigin(req.headers.origin)
+    ? await verifyUser(token) : null;
+  const allowed = Boolean(uid);
   if (!allowed || socket.destroyed) {
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     return;
   }
-  wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws));
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    socketOwners.set(ws, uid as string);
+    wss.emit('connection', ws);
+  });
 });
 
 wss.on('connection', (ws: WebSocket) => {
-  for (const session of whatsappManager.listSessions()) {
+  const uid = socketOwners.get(ws) ?? '';
+  // Only this user's linked devices are streamed to this socket.
+  for (const session of whatsappManager.listSessions(uid)) {
     ws.send(JSON.stringify({ type: 'session_update', session }));
   }
   const unsubscribe = whatsappManager.subscribe((event) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(event));
+    if (ws.readyState !== WebSocket.OPEN || event.ownerUid !== uid) return;
+    ws.send(JSON.stringify(event));
   });
   ws.on('error', () => ws.terminate());
   ws.once('close', unsubscribe);
