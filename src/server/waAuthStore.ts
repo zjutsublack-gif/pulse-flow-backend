@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import {
   BufferJSON,
   initAuthCreds,
@@ -153,6 +154,38 @@ export async function recordSessionStatus(
   `, [sessionId, phone, pushName, status]);
 }
 
+/**
+ * One-time import of credentials that still live in the file session store.
+ * Devices linked before this change are only on disk, so without this the
+ * Postgres-backed store starts empty and every send fails until a rescan.
+ */
+export async function importFileSession(sessionId: string, authDir: string): Promise<boolean> {
+  if (!whatsappAuthEnabled()) return false;
+  if (await hasSessionCreds(sessionId)) return false;
+  const credsPath = `${authDir}/creds.json`;
+  if (!fs.existsSync(credsPath)) return false;
+
+  const pool = await whatsappPool();
+  const rows: Array<{ key_id: string; data: unknown }> = [];
+  for (const entry of fs.readdirSync(authDir)) {
+    if (!entry.endsWith('.json') || entry.includes('.bad')) continue;
+    const keyId = entry === 'creds.json' ? 'creds' : entry.slice(0, -'.json'.length);
+    try {
+      const raw = JSON.parse(fs.readFileSync(`${authDir}/${entry}`, 'utf8'));
+      rows.push({ key_id: keyId, data: serialize(raw) });
+    } catch {
+      // A half-written key file must not abort the whole import.
+    }
+  }
+  if (!rows.some((row) => row.key_id === 'creds')) return false;
+
+  await pool.query(`
+    INSERT INTO whatsapp_auth_state (session_id, key_id, data)
+    SELECT $1, key_id, data FROM jsonb_to_recordset($2::jsonb) AS rows(key_id text, data jsonb)
+    ON CONFLICT (session_id, key_id) DO NOTHING
+  `, [sessionId, JSON.stringify(rows)]);
+  return true;
+}
 /** Keeps the sender account row authoritative so Accounts never shows a stale "Connected". */
 export async function syncSessionToWorkspace(
   sessionId: string,
