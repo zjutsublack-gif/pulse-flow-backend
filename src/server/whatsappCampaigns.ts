@@ -190,9 +190,10 @@ export async function listBackendCampaigns(uid: string) {
 }
 
 async function patchCampaign(client: any, uid: string, id: string, patch: Record<string, unknown>) {
+  // workspace_records only has (uid, collection, id, data) — timestamps live inside `data`.
   await client.query(
-    "UPDATE workspace_records SET data=data || $3::jsonb, updated_at=now() WHERE uid=$1 AND collection='campaigns' AND id=$2",
-    [uid, id, patch],
+    "UPDATE workspace_records SET data=data || $3::jsonb WHERE uid=$1 AND collection='campaigns' AND id=$2",
+    [uid, id, { ...patch, updatedAt: { seconds: Date.now() / 1000 } }],
   );
 }
 
