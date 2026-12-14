@@ -14,15 +14,15 @@ const socketOwners = new WeakMap<WebSocket, string>();
 server.on('upgrade', async (req, socket, head) => {
   const pathname = new URL(req.url || '/', 'http://localhost').pathname;
   const [protocol, token] = (req.headers['sec-websocket-protocol'] || '').split(',').map((value) => value.trim());
-  const uid = pathname === '/ws/whatsapp' && protocol === 'pulse-flow' && allowsOrigin(req.headers.origin)
+  const identity = pathname === '/ws/whatsapp' && protocol === 'pulse-flow' && allowsOrigin(req.headers.origin)
     ? await verifyUser(token) : null;
-  const allowed = Boolean(uid);
+  const allowed = Boolean(identity);
   if (!allowed || socket.destroyed) {
     socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     return;
   }
   wss.handleUpgrade(req, socket, head, (ws) => {
-    socketOwners.set(ws, uid as string);
+    socketOwners.set(ws, identity!.uid);
     wss.emit('connection', ws);
   });
 });
