@@ -24,7 +24,8 @@ import {
   setAdminUserDisabled,
 } from './adminService.ts';
 
-import { allowsOrigin, verifyUser } from './ownerAuth.ts';
+import { verifyUser } from './ownerAuth.ts';
+import { allowedOrigin, allowsOrigin } from './origin.ts';
 import { AdminCredentialsError, hasAdminCredentials } from './firebaseAdmin.ts';
 
 async function getWhatsappManager() {
@@ -35,17 +36,26 @@ async function getWhatsappManager() {
 export function createApiApp(): Express {
   const app = express();
   app.use(compression({ threshold: 1024 }));
+
+  /**
+   * CORS runs before anything that can fail. A preflight must never reach the auth
+   * middleware: a 401 without CORS headers surfaces in the browser as a preflight
+   * error even though the real request was fine. `Access-Control-Max-Age` also lets
+   * the browser reuse one preflight instead of paying a round trip per API call.
+   */
   app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin && allowsOrigin(origin)) {
-      res.vary('Origin');
+    const origin = allowedOrigin(req.headers.origin);
+    res.vary('Origin');
+    if (origin) {
       res.set('Access-Control-Allow-Origin', origin);
       res.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Firebase-ID-Token');
       res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      if (req.method === 'OPTIONS') {
-        res.sendStatus(204);
-        return;
-      }
+      res.set('Access-Control-Max-Age', '7200');
+    }
+    if (req.method === 'OPTIONS') {
+      // Answer every preflight, allowed or not; the browser blocks on missing headers.
+      res.status(204).end();
+      return;
     }
     next();
   });
