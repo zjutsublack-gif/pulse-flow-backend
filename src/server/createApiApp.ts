@@ -15,6 +15,14 @@ import {
   classifyInboundReply,
 } from './aiService.ts';
 import { sendGmailMessage, listGmailMessages } from './gmailService.ts';
+import {
+  createAdminUser,
+  deleteAdminUser,
+  isAdminEmail,
+  listAdminUsers,
+  NotAdminError,
+  setAdminUserDisabled,
+} from './adminService.ts';
 
 import { allowsOrigin, verifyUser } from './ownerAuth.ts';
 
@@ -74,14 +82,73 @@ export function createApiApp(): Express {
       res.status(403).json({ error: 'Origin is not authorized' });
       return;
     }
-    void verifyUser(req.get('X-Firebase-ID-Token')).then((uid) => {
-      if (!uid) {
+    void verifyUser(req.get('X-Firebase-ID-Token')).then((identity) => {
+      if (!identity) {
         res.status(401).json({ error: 'Sign in to continue' });
         return;
       }
-      res.locals.uid = uid;
+      res.locals.uid = identity.uid;
+      res.locals.email = identity.email;
       next();
     });
+  });
+
+  // --- Admin: user management (allowlist via ADMIN_EMAILS) ---
+  app.get('/api/admin/me', (_req, res) => {
+    res.set('Cache-Control', 'no-store').json({ isAdmin: isAdminEmail(res.locals.email as string) });
+  });
+
+  app.get('/api/admin/users', async (req, res) => {
+    try {
+      const pageToken = typeof req.query.pageToken === 'string' ? req.query.pageToken : undefined;
+      res.set('Cache-Control', 'no-store').json(
+        await listAdminUsers(res.locals.email as string, pageToken),
+      );
+    } catch (error) {
+      if (error instanceof NotAdminError) {
+        res.status(403).json({ error: error.message });
+        return;
+      }
+      res.status(503).json({ error: 'User accounts could not load' });
+    }
+  });
+
+  app.post('/api/admin/users', async (req, res) => {
+    try {
+      res.status(201).json(await createAdminUser(res.locals.email as string, req.body ?? {}));
+    } catch (error) {
+      if (error instanceof NotAdminError) {
+        res.status(403).json({ error: error.message });
+        return;
+      }
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Account could not be created' });
+    }
+  });
+
+  app.post('/api/admin/users/:uid/status', async (req, res) => {
+    try {
+      const disabled = req.body?.disabled;
+      if (typeof disabled !== 'boolean') throw new Error('Choose whether to block or enable the account');
+      res.json(await setAdminUserDisabled(res.locals.email as string, req.params.uid, disabled));
+    } catch (error) {
+      if (error instanceof NotAdminError) {
+        res.status(403).json({ error: error.message });
+        return;
+      }
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Account could not be updated' });
+    }
+  });
+
+  app.post('/api/admin/users/:uid/delete', async (req, res) => {
+    try {
+      res.json(await deleteAdminUser(res.locals.email as string, req.params.uid));
+    } catch (error) {
+      if (error instanceof NotAdminError) {
+        res.status(403).json({ error: error.message });
+        return;
+      }
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Account could not be removed' });
+    }
   });
 
   app.post('/api/workspace/:action', async (req, res) => {
