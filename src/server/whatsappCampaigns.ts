@@ -330,16 +330,19 @@ export async function dispatchWhatsAppCampaigns(deliver?: Deliver) {
       const online = (ready.length ? ready : candidates).filter((row) => row.connected);
 
       if (!online.length) {
-        // One reconnect attempt per cycle; ensureConnected also restores stored credentials.
+        // A socket blip must not kill a running campaign: retry in ~15s and keep it LIVE.
         const target = (ready[0] ?? candidates[0]).sessionId;
         try {
           await whatsappManager.ensureConnected(target, 8_000);
         } catch (error) {
+          const message = error instanceof Error ? error.message : 'A WhatsApp session is offline.';
           await patchCampaign(client, uid, id, {
-            status: 'PAUSED',
-            workerNotice: error instanceof Error ? error.message : 'A WhatsApp session is offline. Reconnect it in Accounts.',
+            workerNotice: `${message} Retrying automatically — reconnect this number in Accounts if it stays offline.`,
           });
-          await client.query('UPDATE wa_campaign_runs SET next_at=now() WHERE uid=$1 AND id=$2', [uid, id]);
+          await client.query(
+            'UPDATE wa_campaign_runs SET next_at=now()+interval \'15 seconds\' WHERE uid=$1 AND id=$2',
+            [uid, id],
+          );
           continue;
         }
         await client.query('UPDATE wa_campaign_runs SET next_at=now() WHERE uid=$1 AND id=$2', [uid, id]);
@@ -402,19 +405,34 @@ export async function dispatchWhatsAppCampaigns(deliver?: Deliver) {
       } catch (error) {
         const attempts = Number(next.attempts) || 0;
         const message = error instanceof Error ? error.message : 'WhatsApp send failed';
+        // A dropped socket is transient: requeue the message and keep the campaign LIVE.
+        const transient = /not connected|socket|timeout|ECONN|Connection|restart/i.test(message);
+        const retry = attempts < 3;
         await client.query('BEGIN');
         await client.query(
-          attempts < 3
+          retry
             ? "UPDATE wa_campaign_jobs SET status='PENDING', attempts=attempts+1, reason=$4 WHERE uid=$1 AND campaign_id=$2 AND position=$3"
             : "UPDATE wa_campaign_jobs SET status='FAILED', attempts=attempts+1, reason=$4 WHERE uid=$1 AND campaign_id=$2 AND position=$3",
           [uid, id, next.position, message],
         );
-        await patchCampaign(client, uid, id, {
-          status: 'PAUSED',
-          workerNotice: message,
-          ...(attempts >= 3 ? { failedCount: (Number(campaign.failedCount) || 0) + 1 } : {}),
-        });
+        await patchCampaign(client, uid, id, retry
+          ? {
+              workerNotice: transient
+                ? `${message} Retrying automatically.`
+                : `${message} Retrying (${attempts + 1}/3).`,
+            }
+          : {
+              status: 'PAUSED',
+              workerNotice: message,
+              failedCount: (Number(campaign.failedCount) || 0) + 1,
+            });
         await client.query('COMMIT');
+        if (retry) {
+          await client.query(
+            'UPDATE wa_campaign_runs SET next_at=now()+interval \'15 seconds\' WHERE uid=$1 AND id=$2',
+            [uid, id],
+          );
+        }
         continue;
       }
 
