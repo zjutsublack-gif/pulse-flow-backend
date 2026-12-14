@@ -1,5 +1,4 @@
-import { getAuth } from 'firebase-admin/auth';
-import { initializeApp, getApps } from 'firebase-admin/app';
+import { AdminCredentialsError, adminAuth, hasAdminCredentials } from './firebaseAdmin.ts';
 
 /**
  * Admin capabilities live on the server: the browser never touches Firebase Admin.
@@ -7,8 +6,15 @@ import { initializeApp, getApps } from 'firebase-admin/app';
  */
 
 function firebaseAuth() {
-  if (!getApps().length) initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID });
-  return getAuth();
+  return adminAuth();
+}
+
+/**
+ * Token verification only needs the project ID, so an admin can reach these routes
+ * while user management still lacks a service account. Report that precisely.
+ */
+function assertCredentials() {
+  if (!hasAdminCredentials()) throw new AdminCredentialsError();
 }
 
 export function adminEmails(): Set<string> {
@@ -72,6 +78,7 @@ function toRow(user: {
 
 export async function listAdminUsers(requesterEmail: string | null | undefined, pageToken?: string) {
   assertAdmin(requesterEmail);
+  assertCredentials();
   // Firebase caps a page at 1000 users.
   const page = await firebaseAuth().listUsers(1000, pageToken || undefined);
   const users = page.users
@@ -87,6 +94,7 @@ export async function createAdminUser(
   input: { email?: unknown; password?: unknown; displayName?: unknown },
 ) {
   assertAdmin(requesterEmail);
+  assertCredentials();
   const email = typeof input.email === 'string' ? input.email.trim().toLowerCase() : '';
   const password = typeof input.password === 'string' ? input.password : '';
   const displayName = typeof input.displayName === 'string' ? input.displayName.trim().slice(0, 120) : '';
@@ -116,6 +124,7 @@ export async function setAdminUserDisabled(
   disabled: boolean,
 ) {
   assertAdmin(requesterEmail);
+  assertCredentials();
   if (typeof uid !== 'string' || !uid) throw new Error('Choose an account');
   const target = await firebaseAuth().getUser(uid);
   if (isAdminEmail(target.email)) throw new Error('Administrator accounts cannot be blocked');
