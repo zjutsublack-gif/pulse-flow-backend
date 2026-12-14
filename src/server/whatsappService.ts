@@ -8,6 +8,15 @@ import makeWASocket, {
   useMultiFileAuthState,
   type WASocket,
 } from '@whiskeysockets/baileys';
+import {
+  deleteSessionAuth,
+  hasSessionCreds,
+  listPersistedSessions,
+  recordSessionStatus,
+  syncSessionToWorkspace,
+  useDbAuthState,
+  whatsappAuthEnabled,
+} from './waAuthStore.ts';
 
 export interface WhatsAppSessionSnapshot {
   sessionId: string;
@@ -35,11 +44,16 @@ type SessionListener = (event: {
 }) => void;
 
 const SESSIONS_ROOT = path.resolve(process.env.WHATSAPP_SESSIONS_DIR || '.wa-sessions');
+const MAX_RECONNECT_DELAY_MS = 30_000;
 
 class WhatsAppManager {
   private sockets = new Map<string, WASocket>();
   private snapshots = new Map<string, WhatsAppSessionSnapshot>();
   private listeners = new Set<SessionListener>();
+  private reconnectAttempts = new Map<string, number>();
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private starting = new Map<string, Promise<WhatsAppSessionSnapshot>>();
+  private closing = new Set<string>();
   private logger = pino({ level: 'silent' });
 
   private ensureSessionsRoot(): boolean {
@@ -65,6 +79,22 @@ class WhatsAppManager {
     for (const listener of this.listeners) {
       listener({ type: 'session_update', session: snapshot });
     }
+    void recordSessionStatus(
+      snapshot.sessionId,
+      snapshot.status,
+      snapshot.phoneNumber,
+      snapshot.pushName,
+    ).catch(() => undefined);
+    if (snapshot.status === 'CONNECTED') {
+      void syncSessionToWorkspace(snapshot.sessionId, {
+        status: 'CONNECTED',
+        identifier: snapshot.phoneNumber || 'WhatsApp Device',
+        displayName: snapshot.pushName || 'WhatsApp Device',
+      }).catch(() => undefined);
+    }
+    if (snapshot.status === 'DISCONNECTED' || snapshot.status === 'ERROR') {
+      void syncSessionToWorkspace(snapshot.sessionId, { status: 'DISCONNECTED' }).catch(() => undefined);
+    }
   }
 
   private emitInboundMessage(inbound: InboundWhatsAppEvent) {
@@ -81,94 +111,126 @@ class WhatsAppManager {
     return Array.from(this.snapshots.values());
   }
 
+  public isConnected(sessionId: string): boolean {
+    return this.snapshots.get(sessionId)?.status === 'CONNECTED';
+  }
+
   public async restorePersistedSessions(): Promise<void> {
-    if (!this.ensureSessionsRoot()) return;
-    const dirs = fs.readdirSync(SESSIONS_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory());
-    for (const dir of dirs) {
-      const credsPath = path.join(SESSIONS_ROOT, dir.name, 'creds.json');
-      if (fs.existsSync(credsPath)) {
-        await this.startSession(dir.name).catch(() => undefined);
+    const ids = new Set<string>(await listPersistedSessions().catch(() => []));
+    if (this.ensureSessionsRoot()) {
+      for (const dir of fs.readdirSync(SESSIONS_ROOT, { withFileTypes: true })) {
+        if (dir.isDirectory() && fs.existsSync(path.join(SESSIONS_ROOT, dir.name, 'creds.json'))) {
+          ids.add(dir.name);
+        }
       }
+    }
+    for (const id of ids) {
+      await this.startSession(id).catch(() => undefined);
     }
   }
 
-  public async startSession(sessionId: string): Promise<WhatsAppSessionSnapshot> {
+  private scheduleReconnect(sessionId: string) {
+    if (this.closing.has(sessionId) || this.reconnectTimers.has(sessionId)) return;
+    const attempt = (this.reconnectAttempts.get(sessionId) ?? 0) + 1;
+    this.reconnectAttempts.set(sessionId, attempt);
+    const delay = Math.min(MAX_RECONNECT_DELAY_MS, 2_000 * 2 ** Math.min(attempt - 1, 4));
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(sessionId);
+      void this.startSession(sessionId).catch(() => this.scheduleReconnect(sessionId));
+    }, delay);
+    timer.unref();
+    this.reconnectTimers.set(sessionId, timer);
+  }
+
+  public startSession(sessionId: string): Promise<WhatsAppSessionSnapshot> {
     const cleanId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
-    if (!cleanId) {
-      throw new Error('Invalid sessionId');
-    }
+    if (!cleanId) return Promise.reject(new Error('Invalid sessionId'));
+    const running = this.starting.get(cleanId);
+    if (running) return running;
+    const task = this.openSession(cleanId).finally(() => this.starting.delete(cleanId));
+    this.starting.set(cleanId, task);
+    return task;
+  }
 
+  private async openSession(cleanId: string): Promise<WhatsAppSessionSnapshot> {
     const existingSocket = this.sockets.get(cleanId);
-    if (existingSocket) {
-      const snap = this.snapshots.get(cleanId);
-      if (snap && (snap.status === 'CONNECTED' || snap.status === 'QR_REQUIRED')) {
-        return snap;
-      }
+    const existingSnap = this.snapshots.get(cleanId);
+    if (existingSocket && (existingSnap?.status === 'CONNECTED' || existingSnap?.status === 'QR_REQUIRED')) {
+      return existingSnap;
     }
 
-    this.ensureSessionsRoot();
+    this.closing.delete(cleanId);
     const authDir = path.join(SESSIONS_ROOT, cleanId);
-    if (!fs.existsSync(authDir)) {
-      fs.mkdirSync(authDir, { recursive: true });
-    }
+    const usesDatabase = whatsappAuthEnabled();
+    if (!usesDatabase) this.ensureSessionsRoot();
 
+    const previous = this.snapshots.get(cleanId);
     const initialSnapshot: WhatsAppSessionSnapshot = {
       sessionId: cleanId,
       status: 'INITIALIZING',
-      qrDataUrl: null,
-      phoneNumber: null,
-      pushName: null,
+      qrDataUrl: previous?.status === 'QR_REQUIRED' ? previous.qrDataUrl : null,
+      phoneNumber: previous?.phoneNumber ?? null,
+      pushName: previous?.pushName ?? null,
       errorMessage: null,
       updatedAt: new Date().toISOString(),
     };
     this.emitSessionUpdate(initialSnapshot);
 
     try {
-      const { state, saveCreds } = await useMultiFileAuthState(authDir);
+      const { state, saveCreds } = usesDatabase
+        ? await useDbAuthState(cleanId)
+        : await useMultiFileAuthState(authDir);
       const { version } = await fetchLatestBaileysVersion();
 
       const sock = makeWASocket({
         version,
         auth: state,
-        logger: this.logger as any,
+        logger: this.logger as never,
         printQRInTerminal: false,
         browser: ['PulseFlow AI', 'Chrome', '122.0.0'],
         syncFullHistory: false,
+        markOnlineOnConnect: false,
+        connectTimeoutMs: 30_000,
+        keepAliveIntervalMs: 20_000,
       });
 
       this.sockets.set(cleanId, sock);
 
-      sock.ev.on('creds.update', saveCreds);
+      sock.ev.on('creds.update', () => {
+        void saveCreds().catch(() => undefined);
+      });
 
-      sock.ev.on('connection.update', async (update) => {
+      sock.ev.on('connection.update', (update) => {
         const { connection, lastDisconnect, qr } = update;
         const prev = this.snapshots.get(cleanId) ?? initialSnapshot;
 
         if (qr) {
-          try {
-            const qrDataUrl = await QRCode.toDataURL(qr, {
-              width: 280,
-              margin: 2,
-              color: { dark: '#18181B', light: '#FFFFFF' },
+          void QRCode.toDataURL(qr, {
+            width: 280,
+            margin: 2,
+            color: { dark: '#18181B', light: '#FFFFFF' },
+          })
+            .then((qrDataUrl) => {
+              this.emitSessionUpdate({
+                ...prev,
+                status: 'QR_REQUIRED',
+                qrDataUrl,
+                errorMessage: null,
+                updatedAt: new Date().toISOString(),
+              });
+            })
+            .catch((err: unknown) => {
+              this.emitSessionUpdate({
+                ...prev,
+                status: 'ERROR',
+                errorMessage: err instanceof Error ? err.message : 'Failed to render QR code',
+                updatedAt: new Date().toISOString(),
+              });
             });
-            this.emitSessionUpdate({
-              ...prev,
-              status: 'QR_REQUIRED',
-              qrDataUrl,
-              errorMessage: null,
-              updatedAt: new Date().toISOString(),
-            });
-          } catch (err) {
-            this.emitSessionUpdate({
-              ...prev,
-              status: 'ERROR',
-              errorMessage: err instanceof Error ? err.message : 'Failed to render QR code',
-              updatedAt: new Date().toISOString(),
-            });
-          }
         }
 
         if (connection === 'open') {
+          this.reconnectAttempts.delete(cleanId);
           const rawJid = sock.user?.id || '';
           const digits = rawJid.split(':')[0]?.split('@')[0]?.replace(/\D/g, '') || '';
           const phoneNumber = digits ? `+${digits}` : null;
@@ -181,43 +243,41 @@ class WhatsAppManager {
             errorMessage: null,
             updatedAt: new Date().toISOString(),
           });
-        } else if (connection === 'close') {
-          const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output
-            ?.statusCode;
-          const loggedOut = statusCode === DisconnectReason.loggedOut;
-
-          if (loggedOut) {
-            this.sockets.delete(cleanId);
-            if (fs.existsSync(authDir)) {
-              fs.rmSync(authDir, { recursive: true, force: true });
-            }
-            this.emitSessionUpdate({
-              ...prev,
-              status: 'DISCONNECTED',
-              qrDataUrl: null,
-              errorMessage: 'Session logged out from device.',
-              updatedAt: new Date().toISOString(),
-            });
-          } else {
-            const reasonMsg =
-              lastDisconnect?.error instanceof Error
-                ? lastDisconnect.error.message
-                : 'Connection closed';
-            // Retry automatically on transient disconnects
-            if (statusCode === DisconnectReason.restartRequired) {
-              this.sockets.delete(cleanId);
-              void this.startSession(cleanId);
-            } else {
-              this.sockets.delete(cleanId);
-              this.emitSessionUpdate({
-                ...prev,
-                status: 'DISCONNECTED',
-                errorMessage: reasonMsg,
-                updatedAt: new Date().toISOString(),
-              });
-            }
-          }
+          return;
         }
+
+        if (connection !== 'close') return;
+
+        const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output
+          ?.statusCode;
+        this.sockets.delete(cleanId);
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          this.reconnectAttempts.delete(cleanId);
+          void deleteSessionAuth(cleanId).catch(() => undefined);
+          if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
+          this.emitSessionUpdate({
+            ...prev,
+            status: 'DISCONNECTED',
+            qrDataUrl: null,
+            errorMessage: 'Session logged out from the phone. Reconnect from Accounts.',
+            updatedAt: new Date().toISOString(),
+          });
+          return;
+        }
+
+        // Transient closes (network, restart required, server-side kick) are retried with backoff.
+        const reason = lastDisconnect?.error instanceof Error
+          ? lastDisconnect.error.message
+          : 'Connection closed';
+        this.emitSessionUpdate({
+          ...prev,
+          status: 'INITIALIZING',
+          errorMessage: null,
+          updatedAt: new Date().toISOString(),
+        });
+        void reason;
+        this.scheduleReconnect(cleanId);
       });
 
       sock.ev.on('messages.upsert', (m) => {
@@ -261,16 +321,46 @@ class WhatsAppManager {
     }
   }
 
+  /**
+   * Campaign sends must not fail just because a socket was recycled. This waits for a
+   * stored session to come back online before reporting a hard failure.
+   */
+  public async ensureConnected(sessionId: string, waitMs = 20_000): Promise<WhatsAppSessionSnapshot> {
+    const cleanId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const current = this.snapshots.get(cleanId);
+    if (current?.status === 'CONNECTED') return current;
+
+    const usable = await hasSessionCreds(cleanId).catch(() => false);
+    if (!usable && !this.snapshots.has(cleanId)) {
+      throw new Error(`WhatsApp session "${cleanId}" is not connected. Please scan the QR code in Accounts.`);
+    }
+
+    const started = Date.now();
+    let snapshot = await this.startSession(cleanId).catch(() => this.snapshots.get(cleanId) ?? null);
+    while (Date.now() - started < waitMs) {
+      if (snapshot?.status === 'CONNECTED') return snapshot;
+      if (snapshot?.status === 'QR_REQUIRED' || snapshot?.status === 'ERROR') break;
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      snapshot = this.snapshots.get(cleanId) ?? snapshot;
+    }
+    if (snapshot?.status === 'CONNECTED') return snapshot;
+
+    const hint = snapshot?.status === 'QR_REQUIRED'
+      ? 'Scan the QR code in Accounts to reconnect it.'
+      : 'Open Accounts and re-link this number.';
+    throw new Error(`WhatsApp session "${cleanId}" is not connected. ${hint}`);
+  }
+
   public async sendMessage(params: {
     sessionId: string;
     toPhoneE164: string;
     text: string;
   }): Promise<{ messageId: string }> {
     const cleanId = params.sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const snapshot = await this.ensureConnected(cleanId);
     const sock = this.sockets.get(cleanId);
-    const snap = this.snapshots.get(cleanId);
-    if (!sock || snap?.status !== 'CONNECTED') {
-      throw new Error(`WhatsApp session "${cleanId}" is not connected. Please scan the QR code in Accounts.`);
+    if (!sock || snapshot.status !== 'CONNECTED') {
+      throw new Error(`WhatsApp session "${cleanId}" is not connected. Scan the QR code in Accounts.`);
     }
 
     const digits = params.toPhoneE164.replace(/\D/g, '');
@@ -295,6 +385,12 @@ class WhatsAppManager {
 
   public async logoutSession(sessionId: string): Promise<void> {
     const cleanId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
+    this.closing.add(cleanId);
+    const timer = this.reconnectTimers.get(cleanId);
+    if (timer) clearTimeout(timer);
+    this.reconnectTimers.delete(cleanId);
+    this.reconnectAttempts.delete(cleanId);
+
     const sock = this.sockets.get(cleanId);
     if (sock) {
       try {
@@ -304,10 +400,9 @@ class WhatsAppManager {
       }
       this.sockets.delete(cleanId);
     }
+    await deleteSessionAuth(cleanId).catch(() => undefined);
     const authDir = path.join(SESSIONS_ROOT, cleanId);
-    if (fs.existsSync(authDir)) {
-      fs.rmSync(authDir, { recursive: true, force: true });
-    }
+    if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
     this.emitSessionUpdate({
       sessionId: cleanId,
       status: 'DISCONNECTED',
