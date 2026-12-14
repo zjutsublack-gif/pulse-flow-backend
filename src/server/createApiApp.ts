@@ -25,6 +25,7 @@ import {
 } from './adminService.ts';
 
 import { allowsOrigin, verifyUser } from './ownerAuth.ts';
+import { AdminCredentialsError, hasAdminCredentials } from './firebaseAdmin.ts';
 
 async function getWhatsappManager() {
   const { whatsappManager } = await import('./whatsappService.ts');
@@ -95,7 +96,10 @@ export function createApiApp(): Express {
 
   // --- Admin: user management (allowlist via ADMIN_EMAILS) ---
   app.get('/api/admin/me', (_req, res) => {
-    res.set('Cache-Control', 'no-store').json({ isAdmin: isAdminEmail(res.locals.email as string) });
+    res.set('Cache-Control', 'no-store').json({
+      isAdmin: isAdminEmail(res.locals.email as string),
+      credentialsReady: hasAdminCredentials(),
+    });
   });
 
   app.get('/api/admin/users', async (req, res) => {
@@ -109,6 +113,10 @@ export function createApiApp(): Express {
         res.status(403).json({ error: error.message });
         return;
       }
+      if (error instanceof AdminCredentialsError) {
+        res.status(503).json({ error: error.message });
+        return;
+      }
       res.status(503).json({ error: 'User accounts could not load' });
     }
   });
@@ -119,6 +127,10 @@ export function createApiApp(): Express {
     } catch (error) {
       if (error instanceof NotAdminError) {
         res.status(403).json({ error: error.message });
+        return;
+      }
+      if (error instanceof AdminCredentialsError) {
+        res.status(503).json({ error: error.message });
         return;
       }
       res.status(400).json({ error: error instanceof Error ? error.message : 'Account could not be created' });
@@ -135,6 +147,10 @@ export function createApiApp(): Express {
         res.status(403).json({ error: error.message });
         return;
       }
+      if (error instanceof AdminCredentialsError) {
+        res.status(503).json({ error: error.message });
+        return;
+      }
       res.status(400).json({ error: error instanceof Error ? error.message : 'Account could not be updated' });
     }
   });
@@ -145,6 +161,10 @@ export function createApiApp(): Express {
     } catch (error) {
       if (error instanceof NotAdminError) {
         res.status(403).json({ error: error.message });
+        return;
+      }
+      if (error instanceof AdminCredentialsError) {
+        res.status(503).json({ error: error.message });
         return;
       }
       res.status(400).json({ error: error instanceof Error ? error.message : 'Account could not be removed' });
