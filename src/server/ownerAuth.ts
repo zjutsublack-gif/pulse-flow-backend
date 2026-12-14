@@ -1,11 +1,8 @@
-import { initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { verificationAuth } from './firebaseAdmin.ts';
 
-const projectId = process.env.FIREBASE_PROJECT_ID;
 const allowedOrigins = new Set(
   (process.env.FRONTEND_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean),
 );
-const auth = projectId ? getAuth(initializeApp({ projectId })) : null;
 
 export function allowsOrigin(origin: string | undefined): boolean {
   return !origin || allowedOrigins.has(origin);
@@ -18,7 +15,9 @@ export function allowsOrigin(origin: string | undefined): boolean {
 export async function verifyUser(
   token: string | undefined,
 ): Promise<{ uid: string; email: string } | null> {
-  if (!auth || !token) return null;
+  if (!token) return null;
+  const auth = verificationAuth();
+  if (!auth) return null;
   try {
     const decoded = await auth.verifyIdToken(token);
     if (!decoded.uid) return null;
