@@ -10,6 +10,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import {
   deleteSessionAuth,
+  getSessionOwners,
   hasSessionCreds,
   importFileSession,
   listPersistedSessions,
@@ -42,6 +43,8 @@ type SessionListener = (event: {
   type: 'session_update' | 'inbound_message';
   session?: WhatsAppSessionSnapshot;
   inbound?: InboundWhatsAppEvent;
+  /** Workspace user that linked this session; the socket layer filters events by it. */
+  ownerUid?: string | null;
 }) => void;
 
 /**
@@ -71,6 +74,8 @@ class WhatsAppManager {
   private closing = new Set<string>();
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
   private generations = new Map<string, number>();
+  /** Which workspace user linked each session — every read/write is scoped by this. */
+  private owners = new Map<string, string>();
   private logger = pino({ level: 'silent' });
 
   private ensureSessionsRoot(): boolean {
@@ -93,30 +98,53 @@ class WhatsAppManager {
 
   private emitSessionUpdate(snapshot: WhatsAppSessionSnapshot) {
     this.snapshots.set(snapshot.sessionId, snapshot);
+    const ownerUid = this.owners.get(snapshot.sessionId) ?? null;
     for (const listener of this.listeners) {
-      listener({ type: 'session_update', session: snapshot });
+      listener({ type: 'session_update', session: snapshot, ownerUid });
     }
     void recordSessionStatus(
       snapshot.sessionId,
       snapshot.status,
       snapshot.phoneNumber,
       snapshot.pushName,
+      ownerUid,
     ).catch(() => undefined);
     if (snapshot.status === 'CONNECTED') {
-      void syncSessionToWorkspace(snapshot.sessionId, {
+      void syncSessionToWorkspace(ownerUid, snapshot.sessionId, {
         status: 'CONNECTED',
         identifier: snapshot.phoneNumber || 'WhatsApp Device',
         displayName: snapshot.pushName || 'WhatsApp Device',
       }).catch(() => undefined);
     }
     if (snapshot.status === 'DISCONNECTED' || snapshot.status === 'ERROR') {
-      void syncSessionToWorkspace(snapshot.sessionId, { status: 'DISCONNECTED' }).catch(() => undefined);
+      void syncSessionToWorkspace(ownerUid, snapshot.sessionId, { status: 'DISCONNECTED' }).catch(() => undefined);
     }
   }
 
+  /** Sessions are per workspace user: nobody may read, send from, or stop another user's device. */
+  public setOwner(sessionId: string, uid: string) {
+    const cleanId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (cleanId && uid) this.owners.set(cleanId, uid);
+  }
+
+  public ownerOf(sessionId: string): string | undefined {
+    return this.owners.get(sessionId.replace(/[^a-zA-Z0-9_-]/g, ''));
+  }
+
+  public ownedBy(sessionId: string, uid: string): boolean {
+    const owner = this.ownerOf(sessionId);
+    // Unclaimed sessions are adopted by the first user that asks, e.g. after a restart.
+    if (!owner) {
+      this.setOwner(sessionId, uid);
+      return true;
+    }
+    return owner === uid;
+  }
+
   private emitInboundMessage(inbound: InboundWhatsAppEvent) {
+    const ownerUid = this.owners.get(inbound.sessionId) ?? null;
     for (const listener of this.listeners) {
-      listener({ type: 'inbound_message', inbound });
+      listener({ type: 'inbound_message', inbound, ownerUid });
     }
   }
 
@@ -124,8 +152,10 @@ class WhatsAppManager {
     return this.snapshots.get(sessionId) ?? null;
   }
 
-  public listSessions(): WhatsAppSessionSnapshot[] {
-    return Array.from(this.snapshots.values());
+  public listSessions(uid?: string): WhatsAppSessionSnapshot[] {
+    const all = Array.from(this.snapshots.values());
+    if (!uid) return all;
+    return all.filter((session) => this.owners.get(session.sessionId) === uid);
   }
 
   public isConnected(sessionId: string): boolean {
@@ -133,6 +163,10 @@ class WhatsAppManager {
   }
 
   public async restorePersistedSessions(): Promise<void> {
+    // Restore ownership before sockets reopen so syncs land in the right workspace.
+    for (const [sessionId, uid] of await getSessionOwners().catch(() => new Map<string, string>())) {
+      this.owners.set(sessionId, uid);
+    }
     const ids = new Set<string>(await listPersistedSessions().catch(() => []));
     if (this.ensureSessionsRoot()) {
       for (const dir of fs.readdirSync(SESSIONS_ROOT, { withFileTypes: true })) {
