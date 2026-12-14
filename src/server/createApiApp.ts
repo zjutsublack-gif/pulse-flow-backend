@@ -16,7 +16,7 @@ import {
 } from './aiService.ts';
 import { sendGmailMessage, listGmailMessages } from './gmailService.ts';
 
-import { allowsOrigin, verifyOwner } from './ownerAuth.ts';
+import { allowsOrigin, verifyUser } from './ownerAuth.ts';
 
 async function getWhatsappManager() {
   const { whatsappManager } = await import('./whatsappService.ts');
@@ -68,19 +68,24 @@ export function createApiApp(): Express {
     res.set('Cache-Control', 'no-store').redirect(303, destination.toString());
   });
 
+  // Every authenticated Firebase user gets their own workspace scope.
   app.use('/api', (req, res, next) => {
     if (!allowsOrigin(req.headers.origin)) {
       res.status(403).json({ error: 'Origin is not authorized' });
       return;
     }
-    void verifyOwner(req.get('X-Firebase-ID-Token')).then((allowed) => {
-      if (allowed) next();
-      else res.status(401).json({ error: 'Sign in as the workspace owner' });
+    void verifyUser(req.get('X-Firebase-ID-Token')).then((uid) => {
+      if (!uid) {
+        res.status(401).json({ error: 'Sign in to continue' });
+        return;
+      }
+      res.locals.uid = uid;
+      next();
     });
   });
 
   app.post('/api/workspace/:action', async (req, res) => {
-    const uid = process.env.FIREBASE_OWNER_UID!;
+    const uid = (res.locals.uid as string);
     try {
       if (req.params.action === 'read') {
         res.json(await readWorkspace(uid, req.body ?? {}));
@@ -117,7 +122,7 @@ export function createApiApp(): Express {
         SELECT g.account_id,g.can_read FROM gmail_campaign_credentials g JOIN workspace_records a
         ON a.uid=g.uid AND a.collection='senderAccounts' AND a.id=g.account_id
           AND lower(a.data->>'identifier')=g.email WHERE g.uid=$1
-      `, [process.env.FIREBASE_OWNER_UID]);
+      `, [(res.locals.uid as string)]);
       res.set('Cache-Control', 'no-store').json({ accountIds: result.rows.map((row) => row.account_id), inboxAccountIds: result.rows.filter((row) => row.can_read).map((row) => row.account_id) });
     } catch {
       res.status(503).json({ error: 'Background Gmail accounts could not load' });
@@ -128,7 +133,7 @@ export function createApiApp(): Express {
     try {
       const accountId = req.body?.accountId ?? '';
       if (typeof accountId !== 'string') throw new Error('Choose a Gmail sender');
-      const url = await gmailAuthorizationUrl(process.env.FIREBASE_OWNER_UID!, accountId);
+      const url = await gmailAuthorizationUrl((res.locals.uid as string), accountId);
       res.set('Cache-Control', 'no-store').json({ url });
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Could not authorize Gmail' });
@@ -139,7 +144,7 @@ export function createApiApp(): Express {
     try {
       const db = await campaignPool();
       await db.query('DELETE FROM gmail_campaign_credentials WHERE uid=$1 AND account_id=$2',
-        [process.env.FIREBASE_OWNER_UID, req.body?.accountId]);
+        [(res.locals.uid as string), req.body?.accountId]);
       res.json({ ok: true });
     } catch {
       res.status(503).json({ error: 'Background Gmail authorization could not be removed' });
@@ -148,7 +153,7 @@ export function createApiApp(): Express {
 
   app.post('/api/gmail/campaigns', async (req, res) => {
     try {
-      res.status(201).json(await startGmailCampaign(process.env.FIREBASE_OWNER_UID!, req.body));
+      res.status(201).json(await startGmailCampaign((res.locals.uid as string), req.body));
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Could not queue Gmail campaign' });
     }
@@ -156,14 +161,14 @@ export function createApiApp(): Express {
 
   app.post('/api/gmail/campaigns/:id/status', async (req, res) => {
     try {
-      res.json(await setGmailCampaignStatus(process.env.FIREBASE_OWNER_UID!, req.params.id, req.body?.status));
+      res.json(await setGmailCampaignStatus((res.locals.uid as string), req.params.id, req.body?.status));
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Could not update Gmail campaign' });
     }
   });
 
   app.post('/api/campaigns/:id/delete', async (req, res) => {
-    const uid = process.env.FIREBASE_OWNER_UID!;
+    const uid = (res.locals.uid as string);
     try {
       await deleteScheduledCampaign(uid, req.params.id).catch(async (gmailError) => {
         // WhatsApp queues live in their own tables; try them before surfacing the error.
@@ -180,7 +185,7 @@ export function createApiApp(): Express {
   app.get('/api/campaigns', async (_req, res) => {
     try {
       res.set('Cache-Control', 'no-store').json({
-        campaigns: await listBackendCampaigns(process.env.FIREBASE_OWNER_UID!),
+        campaigns: await listBackendCampaigns((res.locals.uid as string)),
       });
     } catch {
       res.status(503).json({ error: 'Campaigns could not load' });
@@ -189,7 +194,7 @@ export function createApiApp(): Express {
 
   app.post('/api/whatsapp/campaigns', async (req, res) => {
     try {
-      res.status(201).json(await startWhatsAppCampaign(process.env.FIREBASE_OWNER_UID!, req.body));
+      res.status(201).json(await startWhatsAppCampaign((res.locals.uid as string), req.body));
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Could not queue WhatsApp campaign' });
     }
@@ -198,23 +203,29 @@ export function createApiApp(): Express {
   app.post('/api/whatsapp/campaigns/:id/status', async (req, res) => {
     try {
       res.json(await setWhatsAppCampaignStatus(
-        process.env.FIREBASE_OWNER_UID!, req.params.id, req.body?.status,
+        (res.locals.uid as string), req.params.id, req.body?.status,
       ));
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Could not update WhatsApp campaign' });
     }
   });
 
-  app.get('/api/whatsapp/sessions', async (req, res) => {
+  app.get('/api/whatsapp/sessions', async (_req, res) => {
     const mgr = await getWhatsappManager();
-    res.json({ sessions: mgr.listSessions() });
+    res.json({ sessions: mgr.listSessions(res.locals.uid as string) });
   });
 
   app.post('/api/whatsapp/sessions/start', async (req, res) => {
     try {
       const { sessionId } = req.body as { sessionId?: string };
-      const id = sessionId || `wa_${Date.now()}`;
+      const uid = res.locals.uid as string;
+      const id = sessionId || `wa_${uid.slice(0, 6)}_${Date.now()}`;
       const mgr = await getWhatsappManager();
+      if (!mgr.ownedBy(id, uid)) {
+        res.status(403).json({ error: 'That WhatsApp session belongs to another account' });
+        return;
+      }
+      mgr.setOwner(id, uid);
       const snapshot = await mgr.startSession(id);
       res.json({ session: snapshot });
     } catch (err) {
@@ -224,6 +235,10 @@ export function createApiApp(): Express {
 
   app.get('/api/whatsapp/sessions/:sessionId', async (req, res) => {
     const mgr = await getWhatsappManager();
+    if (!mgr.ownedBy(req.params.sessionId, res.locals.uid as string)) {
+      res.status(403).json({ error: 'That WhatsApp session belongs to another account' });
+      return;
+    }
     const snap = mgr.getSessionSnapshot(req.params.sessionId);
     if (!snap) {
       res.status(404).json({ error: 'Session not found' });
@@ -245,6 +260,10 @@ export function createApiApp(): Express {
       }
       // Manual one-off sends only. Campaign delivery is queued server-side.
       const mgr = await getWhatsappManager();
+      if (!mgr.ownedBy(sessionId, res.locals.uid as string)) {
+        res.status(403).json({ error: 'That WhatsApp session belongs to another account' });
+        return;
+      }
       res.json(await mgr.sendMessage({ sessionId, toPhoneE164, text }));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'WhatsApp send failed' });
@@ -254,6 +273,10 @@ export function createApiApp(): Express {
   app.post('/api/whatsapp/sessions/:sessionId/logout', async (req, res) => {
     try {
       const mgr = await getWhatsappManager();
+      if (!mgr.ownedBy(req.params.sessionId, res.locals.uid as string)) {
+        res.status(403).json({ error: 'That WhatsApp session belongs to another account' });
+        return;
+      }
       await mgr.logoutSession(req.params.sessionId);
       res.json({ ok: true });
     } catch (err) {
@@ -264,7 +287,7 @@ export function createApiApp(): Express {
   app.get('/api/gmail/inbox', async (req, res) => {
     try {
       const maxResults = Math.max(1, Math.min(100, Number(req.query.maxResults) || 20));
-      const credentials = await gmailSenderAccess(process.env.FIREBASE_OWNER_UID!, req.query.accountId, true);
+      const credentials = await gmailSenderAccess((res.locals.uid as string), req.query.accountId, true);
       const messages = await listGmailMessages(credentials.accessToken, maxResults);
       res.set('Cache-Control', 'no-store').json({ messages });
     } catch (err) {
@@ -279,7 +302,7 @@ export function createApiApp(): Express {
         res.status(400).json({ error: 'A recipient and message body are required.' });
         return;
       }
-      const credentials = await gmailSenderAccess(process.env.FIREBASE_OWNER_UID!, accountId);
+      const credentials = await gmailSenderAccess((res.locals.uid as string), accountId);
       const result = await sendGmailMessage({
         accessToken: credentials.accessToken, fromEmail: credentials.email, toEmail,
         subject: subject || 'Following up', body, threadId, inReplyTo,
