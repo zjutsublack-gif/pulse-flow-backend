@@ -31,8 +31,12 @@ export async function startGmailCampaign(uid: string, input: any) {
     );
     const byId = new Map(leads.rows.map(row => [row.id, row.data]));
     const recipients = new Set<string>();
+    const requestedLimit = Number(input.sendLimit);
+    const sendLimit = Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.min(input.jobs.length, Math.floor(requestedLimit)) : input.jobs.length;
     const jobs = [];
     for (const job of input.jobs) {
+      if (jobs.length >= sendLimit) break;
       const lead = byId.get(job.leadId);
       if (!lead || lead.doNotContact || lead.previouslyContacted || !validAddress(lead.emailPrimary)) continue;
       const recipient = lead.emailPrimary.toLowerCase();
@@ -54,6 +58,7 @@ export async function startGmailCampaign(uid: string, input: any) {
       selectedAccountIds: accounts.rows.map(row => row.id),
       subjectTemplate: input.subjectTemplate, bodyTemplate: input.bodyTemplate, followUpTemplate: input.followUpTemplate,
       emailsPerHour: input.emailsPerHour, delayMinSec: input.delayMinSec, delayMaxSec: input.delayMinSec,
+      totalAudience: Number(input.audienceSize) || jobs.length, sendLimit: jobs.length,
       totalEligible: jobs.length, sentCount: 0, failedCount: 0, skippedCount: 0,
       excludedCount: (Number(input.excludedCount) || 0) + input.jobs.length - jobs.length,
       replyCount: 0, interestedCount: 0, createdAt: stamp, updatedAt: stamp,
