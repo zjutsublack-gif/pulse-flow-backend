@@ -1,3 +1,4 @@
+import { createPrivateKey } from 'node:crypto';
 import { cert, getApps, initializeApp, type App, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
 
@@ -31,6 +32,23 @@ function normalizePrivateKey(value: string): string {
   return value.replace(/\\r/g, '').replace(/\\n/g, '\n').trim();
 }
 
+/**
+ * Railway and similar dashboards store secrets shell-escaped, so a pasted JSON key can
+ * arrive as `{\"type\": ...\"private_key\": \"...\\n...\"}`. Decoding it as a quoted
+ * string restores the real characters. Anything unparseable is left untouched.
+ */
+function unescapePayload(text: string): string | null {
+  const trimmed = text.trim();
+  const body = trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1) : trimmed;
+  if (!body.includes('\\')) return null;
+  try {
+    const decoded = JSON.parse(`"${body}"`) as string;
+    return decoded === body ? null : decoded;
+  } catch {
+    return null;
+  }
+}
+
 function isJson(text: string): boolean {
   const trimmed = text.trim();
   return trimmed.startsWith('{') && trimmed.endsWith('}');
@@ -62,20 +80,49 @@ function asPemOnly(text: string): ServiceAccount | null {
   } as ServiceAccount;
 }
 
+/** A credential is only useful if its key can actually sign. */
+function isUsable(credential: ServiceAccount): boolean {
+  // Parsed JSON keeps snake_case; the object we build by hand uses camelCase.
+  const raw = credential as { privateKey?: string; private_key?: string };
+  const key = raw.privateKey ?? raw.private_key;
+  if (typeof key !== 'string' || !isPem(key)) return false;
+  try {
+    createPrivateKey(normalizePrivateKey(key));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryAllShapes(text: string): ServiceAccount | null {
+  let candidate: string | null = text;
+  // Dashboards may escape the value once or twice; peel until it parses.
+  for (let pass = 0; pass < 3 && candidate; pass += 1) {
+    try {
+      const parsed = asJson(candidate) ?? asPemOnly(candidate);
+      if (parsed && isUsable(parsed)) return parsed;
+    } catch {
+      // Fall through to the next shape.
+    }
+    candidate = unescapePayload(candidate);
+  }
+  return null;
+}
+
 function parseServiceAccount(raw: string): ServiceAccount {
   const text = raw.trim();
 
-  const direct = asJson(text) ?? asPemOnly(text);
+  const direct = tryAllShapes(text);
   if (direct) return direct;
 
-  // Anything else is treated as base64 of one of the two shapes above.
+  // Fall back to base64 of any of the shapes above.
   let decoded = '';
   try {
     decoded = Buffer.from(text, 'base64').toString('utf8').trim();
   } catch {
     decoded = '';
   }
-  const fromBase64 = decoded ? asJson(decoded) ?? asPemOnly(decoded) : null;
+  const fromBase64 = decoded ? tryAllShapes(decoded) : null;
   if (fromBase64) return fromBase64;
 
   throw new AdminCredentialsError();
