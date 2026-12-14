@@ -1,6 +1,6 @@
 # Pulse Flow backend
 
-Persistent Node.js 24 service for Railway. Runs Gmail, Gemini, and the WhatsApp multi-device connection. API requests and WebSocket upgrades require a Firebase ID token for one configured workspace owner. The public health endpoint is `GET /api/health`.
+Persistent Node.js 24 service for Railway. Runs Gmail, Gemini, and the WhatsApp multi-device connection. The API is multi-tenant: every request and WebSocket upgrade requires a Firebase ID token, and all data access is scoped to that token's uid, so each signed-in user only ever sees their own workspace, senders and campaigns. The public health endpoint is `GET /api/health`.
 
 ## Deploy on Railway
 
@@ -11,13 +11,15 @@ Persistent Node.js 24 service for Railway. Runs Gmail, Gemini, and the WhatsApp 
 | Variable | Value |
 | --- | --- |
 | `FIREBASE_PROJECT_ID` | `pulseflow-firebase`, or the project ID used by the frontend |
-| `FIREBASE_OWNER_UID` | Your Firebase Authentication user UID, from Authentication → Users |
+| `FIREBASE_OWNER_UID` | Optional — only read by `scripts/migrate-firestore.ts`. Any verified Firebase user can sign in to the API. |
 | `FRONTEND_ORIGINS` | The full Vercel origin, such as `https://your-app.vercel.app`. Separate multiple origins with commas and omit trailing slashes. |
+| `ADMIN_EMAILS` | Comma-separated emails allowed to use the in-app Admin page and `/api/admin/*`, such as `you@company.com,ops@company.com`. Server-side only; admins are never granted from the browser. Leave empty to disable administration. |
 | `GEMINI_API_KEY` | Your server-side Gemini key |
 | `WHATSAPP_SESSIONS_DIR` | `/data/whatsapp` with a Railway volume mounted at `/data` |
+| `DATABASE_URL` | Reference to the Railway PostgreSQL plugin. Required for server-side campaign queues and durable WhatsApp credentials. |
 
 4. Attach the volume so linked WhatsApp devices survive redeploys. Keep its contents private.
-5. Confirm `/api/health` returns JSON, then sign in via Vercel with the configured owner account and pair WhatsApp. The health endpoint confirms server startup. Verify live WhatsApp, Gmail, and Gemini from the signed-in app.
+5. Confirm `/api/health` returns JSON, then sign in via Vercel with any Google account and pair WhatsApp. Each account is isolated: its own leads, senders, campaigns and WhatsApp devices. The health endpoint confirms server startup. Verify live WhatsApp, Gmail, and Gemini from the signed-in app.
 
 For local development, use Node.js 24, copy `.env.example` to `.env`, fill in the values, run `npm ci`, then `node --env-file=.env server.ts`.
 
@@ -35,6 +37,20 @@ Before enabling PostgreSQL in Vercel, copy the existing workspace. Run the migra
 4. Firebase sign-in is retained. WhatsApp campaign timers still run in the signed-in browser tab.
 
 Once PostgreSQL receives new writes, reconcile them before switching back to Firestore.
+
+## Account administration
+
+`ADMIN_EMAILS` is the only source of administrator access; nothing in the database or browser can grant it. The routes below require a valid Firebase ID token whose email appears in that list.
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/admin/me` | Returns `{ isAdmin }` for the signed-in account, so the app can show or hide the Admin page. |
+| `GET /api/admin/users?pageToken=` | Lists accounts with status, providers, created and last sign-in timestamps. |
+| `POST /api/admin/users` | Creates an email/password account from `{ email, password, displayName }`. |
+| `POST /api/admin/users/:uid/status` | Blocks or restores an account with `{ disabled: true \| false }`. Blocking also revokes refresh tokens so open sessions end. |
+| `POST /api/admin/users/:uid/delete` | Permanently removes an account. |
+
+An administrator cannot block or delete their own account or another administrator, which prevents locking everyone out. All of this lives in `src/server/adminService.ts` and is mounted in `src/server/createApiApp.ts`; the browser never holds Firebase Admin credentials.
 
 ## Background Gmail campaigns
 
