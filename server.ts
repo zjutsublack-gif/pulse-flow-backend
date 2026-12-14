@@ -1,4 +1,5 @@
 import { startGmailWorker } from './src/server/gmailCampaigns.ts';
+import { startWhatsAppCampaignWorker } from './src/server/whatsappCampaigns.ts';
 import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import { createApiApp } from './src/server/createApiApp.ts';
@@ -48,6 +49,7 @@ wss.on('connection', (ws: WebSocket) => ws.on('pong', () => heartbeats.delete(ws
 const port = Number(process.env.PORT || 3000);
 server.listen(port, '0.0.0.0', () => {
   startGmailWorker();
+  startWhatsAppCampaignWorker();
   console.log(`Pulse Flow API listening on port ${port}`);
   void whatsappManager.restorePersistedSessions().catch((error) => {
     console.error('Could not restore WhatsApp sessions:', error);
