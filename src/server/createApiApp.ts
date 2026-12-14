@@ -1,5 +1,11 @@
 import { campaignPool, completeGmailAuthorization, gmailAuthorizationUrl, gmailSenderAccess } from './campaignOAuth.ts';
-import { setGmailCampaignStatus, startGmailCampaign, deleteScheduledCampaign, withLiveWhatsAppCampaign } from './gmailCampaigns.ts';
+import { setGmailCampaignStatus, startGmailCampaign, deleteScheduledCampaign } from './gmailCampaigns.ts';
+import {
+  deleteWhatsAppCampaign,
+  listBackendCampaigns,
+  setWhatsAppCampaignStatus,
+  startWhatsAppCampaign,
+} from './whatsappCampaigns.ts';
 import compression from 'compression';
 import { readWorkspace, writeWorkspace, workspacePool } from './workspaceStore.ts';
 import express, { type Express, type Request, type Response } from 'express';
@@ -157,11 +163,45 @@ export function createApiApp(): Express {
   });
 
   app.post('/api/campaigns/:id/delete', async (req, res) => {
+    const uid = process.env.FIREBASE_OWNER_UID!;
     try {
-      await deleteScheduledCampaign(process.env.FIREBASE_OWNER_UID!, req.params.id);
+      await deleteScheduledCampaign(uid, req.params.id).catch(async (gmailError) => {
+        // WhatsApp queues live in their own tables; try them before surfacing the error.
+        await deleteWhatsAppCampaign(uid, req.params.id);
+        void gmailError;
+      });
       res.json({ ok: true });
     } catch (err) {
       res.status(409).json({ error: err instanceof Error ? err.message : 'Campaign deletion failed' });
+    }
+  });
+
+  // Campaigns the server owns (Gmail and WhatsApp) so the browser can mirror their progress.
+  app.get('/api/campaigns', async (_req, res) => {
+    try {
+      res.set('Cache-Control', 'no-store').json({
+        campaigns: await listBackendCampaigns(process.env.FIREBASE_OWNER_UID!),
+      });
+    } catch {
+      res.status(503).json({ error: 'Campaigns could not load' });
+    }
+  });
+
+  app.post('/api/whatsapp/campaigns', async (req, res) => {
+    try {
+      res.status(201).json(await startWhatsAppCampaign(process.env.FIREBASE_OWNER_UID!, req.body));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Could not queue WhatsApp campaign' });
+    }
+  });
+
+  app.post('/api/whatsapp/campaigns/:id/status', async (req, res) => {
+    try {
+      res.json(await setWhatsAppCampaignStatus(
+        process.env.FIREBASE_OWNER_UID!, req.params.id, req.body?.status,
+      ));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Could not update WhatsApp campaign' });
     }
   });
 
@@ -194,22 +234,18 @@ export function createApiApp(): Express {
 
   app.post('/api/whatsapp/send', async (req, res) => {
     try {
-      const { sessionId, toPhoneE164, text, campaignId } = req.body as {
+      const { sessionId, toPhoneE164, text } = req.body as {
         sessionId: string;
         toPhoneE164: string;
         text: string;
-        campaignId?: string;
       };
       if (!sessionId || !toPhoneE164 || !text) {
         res.status(400).json({ error: 'sessionId, toPhoneE164, and text are required.' });
         return;
       }
+      // Manual one-off sends only. Campaign delivery is queued server-side.
       const mgr = await getWhatsappManager();
-      const send = () => mgr.sendMessage({ sessionId, toPhoneE164, text });
-      const result = campaignId
-        ? await withLiveWhatsAppCampaign(process.env.FIREBASE_OWNER_UID!, campaignId, send)
-        : await send();
-      res.json(result);
+      res.json(await mgr.sendMessage({ sessionId, toPhoneE164, text }));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'WhatsApp send failed' });
     }
