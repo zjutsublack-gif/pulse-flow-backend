@@ -12,8 +12,10 @@ Persistent Node.js 24 service for Railway. Runs Gmail, Gemini, and the WhatsApp 
 | --- | --- |
 | `FIREBASE_PROJECT_ID` | `pulseflow-firebase`, or the project ID used by the frontend |
 | `FIREBASE_OWNER_UID` | Optional — only read by `scripts/migrate-firestore.ts`. Any verified Firebase user can sign in to the API. |
-| `FRONTEND_ORIGINS` | The full Vercel origin, such as `https://your-app.vercel.app`. Separate multiple origins with commas and omit trailing slashes. |
+| `FRONTEND_ORIGINS` | The full Vercel origin, such as `https://your-app.vercel.app`. Separate multiple origins with commas and omit trailing slashes. Entries may use `*.vercel.app` to allow preview deployments. |
 | `ADMIN_EMAILS` | Comma-separated emails allowed to use the in-app Admin page and `/api/admin/*`, such as `you@company.com,ops@company.com`. Server-side only; admins are never granted from the browser. Leave empty to disable administration. |
+| `FIREBASE_SERVICE_ACCOUNT` | The whole service-account JSON key from Firebase Console → Project settings → Service accounts. Raw JSON or base64 of that JSON both work. Required for listing, creating, blocking, and deleting users; verifying sign-in tokens works without it. |
+| `FIREBASE_PRIVATE_KEY` + `FIREBASE_CLIENT_EMAIL` | Optional alternative to `FIREBASE_SERVICE_ACCOUNT` when you only have the PEM key: paste the `private_key` value and its `client_email`. `FIREBASE_PROJECT_ID` must also be set. |
 | `GEMINI_API_KEY` | Your server-side Gemini key |
 | `WHATSAPP_SESSIONS_DIR` | `/data/whatsapp` with a Railway volume mounted at `/data` |
 | `DATABASE_URL` | Reference to the Railway PostgreSQL plugin. Required for server-side campaign queues and durable WhatsApp credentials. |
