@@ -30,6 +30,7 @@ export async function whatsappPool() {
       session_id text PRIMARY KEY, phone text, push_name text,
       status text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE whatsapp_session_registry ADD COLUMN IF NOT EXISTS owner_uid text;
   `).catch((error) => {
     schema = undefined;
     throw error;
@@ -136,22 +137,35 @@ export async function deleteSessionAuth(sessionId: string): Promise<void> {
   await pool.query('DELETE FROM whatsapp_session_registry WHERE session_id=$1', [sessionId]);
 }
 
+/** Which workspace user linked each session, so a restart restores per-user ownership. */
+export async function getSessionOwners(): Promise<Map<string, string>> {
+  if (!whatsappAuthEnabled()) return new Map();
+  const pool = await whatsappPool();
+  const result = await pool.query(
+    "SELECT session_id, owner_uid FROM whatsapp_session_registry WHERE owner_uid IS NOT NULL",
+  );
+  return new Map(result.rows.map((row) => [row.session_id as string, row.owner_uid as string]));
+}
+
 export async function recordSessionStatus(
   sessionId: string,
   status: string,
   phone: string | null,
   pushName: string | null,
+  ownerUid?: string | null,
 ): Promise<void> {
   if (!whatsappAuthEnabled()) return;
   const pool = await whatsappPool();
   await pool.query(`
-    INSERT INTO whatsapp_session_registry (session_id, phone, push_name, status, updated_at)
-    VALUES ($1,$2,$3,$4,now())
+    INSERT INTO whatsapp_session_registry (session_id, phone, push_name, status, owner_uid, updated_at)
+    VALUES ($1,$2,$3,$4,$5,now())
     ON CONFLICT (session_id) DO UPDATE SET
       phone=COALESCE(EXCLUDED.phone, whatsapp_session_registry.phone),
       push_name=COALESCE(EXCLUDED.push_name, whatsapp_session_registry.push_name),
-      status=EXCLUDED.status, updated_at=now()
-  `, [sessionId, phone, pushName, status]);
+      status=EXCLUDED.status,
+      owner_uid=COALESCE(EXCLUDED.owner_uid, whatsapp_session_registry.owner_uid),
+      updated_at=now()
+  `, [sessionId, phone, pushName, status, ownerUid ?? null]);
 }
 
 /**
@@ -188,10 +202,10 @@ export async function importFileSession(sessionId: string, authDir: string): Pro
 }
 /** Keeps the sender account row authoritative so Accounts never shows a stale "Connected". */
 export async function syncSessionToWorkspace(
+  uid: string | null | undefined,
   sessionId: string,
   patch: Record<string, unknown>,
 ): Promise<void> {
-  const uid = process.env.FIREBASE_OWNER_UID;
   if (!whatsappAuthEnabled() || !uid) return;
   const pool = await whatsappPool();
   await pool.query(`
