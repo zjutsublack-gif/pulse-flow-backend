@@ -11,6 +11,7 @@ import makeWASocket, {
 import {
   deleteSessionAuth,
   hasSessionCreds,
+  importFileSession,
   listPersistedSessions,
   recordSessionStatus,
   syncSessionToWorkspace,
@@ -43,7 +44,21 @@ type SessionListener = (event: {
   inbound?: InboundWhatsAppEvent;
 }) => void;
 
-const SESSIONS_ROOT = path.resolve(process.env.WHATSAPP_SESSIONS_DIR || '.wa-sessions');
+/**
+ * Credentials must live on the mounted volume, not inside the container image:
+ * `/app` is recreated on every deploy, which silently unlinks every device.
+ */
+const LEGACY_SESSIONS_DIRS = [path.resolve('.wa-sessions'), path.resolve('/app/.wa-sessions')];
+
+function resolveSessionsRoot(): string {
+  const configured = process.env.WHATSAPP_SESSIONS_DIR?.trim();
+  if (configured) return path.resolve(configured);
+  // Railway mounts persistent storage at /data; prefer it so pairing survives redeploys.
+  if (fs.existsSync('/data')) return path.resolve('/data/whatsapp');
+  return LEGACY_SESSIONS_DIRS[0];
+}
+
+const SESSIONS_ROOT = resolveSessionsRoot();
 const MAX_RECONNECT_DELAY_MS = 30_000;
 
 class WhatsAppManager {
@@ -54,6 +69,8 @@ class WhatsAppManager {
   private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private starting = new Map<string, Promise<WhatsAppSessionSnapshot>>();
   private closing = new Set<string>();
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private generations = new Map<string, number>();
   private logger = pino({ level: 'silent' });
 
   private ensureSessionsRoot(): boolean {
@@ -127,6 +144,34 @@ class WhatsAppManager {
     for (const id of ids) {
       await this.startSession(id).catch(() => undefined);
     }
+    this.startWatchdog();
+  }
+
+  /**
+   * A linked number must stay linked until someone unlinks it on the phone. Nothing in a
+   * Baileys credential expires on its own, so any session that lost its socket (container
+   * restart, network blip, server-side kick) is simply reopened — forever, with backoff.
+   */
+  private startWatchdog() {
+    if (this.watchdogTimer) return;
+    this.watchdogTimer = setInterval(() => {
+      void this.reviveSessions();
+    }, 60_000);
+    this.watchdogTimer.unref();
+  }
+
+  private async reviveSessions(): Promise<void> {
+    const ids = new Set<string>(await listPersistedSessions().catch(() => []));
+    for (const [id, snap] of this.snapshots) {
+      // DISCONNECTED means the phone unlinked us; only a new QR scan can fix that.
+      if (snap.status !== 'DISCONNECTED') ids.add(id);
+    }
+    for (const id of ids) {
+      if (this.closing.has(id) || this.starting.has(id) || this.sockets.has(id)) continue;
+      const snap = this.snapshots.get(id);
+      if (snap?.status === 'CONNECTED' || snap?.status === 'QR_REQUIRED') continue;
+      void this.startSession(id).catch(() => this.scheduleReconnect(id));
+    }
   }
 
   private scheduleReconnect(sessionId: string) {
@@ -159,10 +204,34 @@ class WhatsAppManager {
       return existingSnap;
     }
 
+    // Two live sockets sharing one registration make WhatsApp kick both with 440
+    // (connectionReplaced), which looks like random disconnects. Always retire the old one.
+    if (existingSocket) {
+      try {
+        existingSocket.end(undefined);
+      } catch {
+        // Socket already dead
+      }
+      this.sockets.delete(cleanId);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+
     this.closing.delete(cleanId);
     const authDir = path.join(SESSIONS_ROOT, cleanId);
     const usesDatabase = whatsappAuthEnabled();
     if (!usesDatabase) this.ensureSessionsRoot();
+
+    // Devices linked before the Postgres store existed only have file creds. Import them
+    // once so the linked number keeps working without asking the user to rescan.
+    if (usesDatabase) {
+      this.ensureSessionsRoot();
+      await importFileSession(cleanId, authDir).catch(() => false);
+      // Older deploys wrote creds into the container filesystem; adopt them once.
+      for (const legacy of LEGACY_SESSIONS_DIRS) {
+        if (path.resolve(legacy, cleanId) === path.resolve(authDir)) continue;
+        if (await importFileSession(cleanId, path.join(legacy, cleanId)).catch(() => false)) break;
+      }
+    }
 
     const previous = this.snapshots.get(cleanId);
     const initialSnapshot: WhatsAppSessionSnapshot = {
@@ -195,12 +264,17 @@ class WhatsAppManager {
       });
 
       this.sockets.set(cleanId, sock);
+      // Events from a retired socket must never overwrite the state of a newer one.
+      const generation = (this.generations.get(cleanId) ?? 0) + 1;
+      this.generations.set(cleanId, generation);
+      const current = () => this.generations.get(cleanId) === generation;
 
       sock.ev.on('creds.update', () => {
         void saveCreds().catch(() => undefined);
       });
 
       sock.ev.on('connection.update', (update) => {
+        if (!current()) return;
         const { connection, lastDisconnect, qr } = update;
         const prev = this.snapshots.get(cleanId) ?? initialSnapshot;
 
