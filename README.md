@@ -11,7 +11,7 @@ Persistent Node.js 24 service for Railway. Runs Gmail, Gemini, and the WhatsApp 
 | Variable | Value |
 | --- | --- |
 | `FIREBASE_PROJECT_ID` | `pulseflow-firebase`, or the project ID used by the frontend |
-| `FIREBASE_OWNER_UID` | Optional — only read by `scripts/migrate-firestore.ts`. Any verified Firebase user can sign in to the API. |
+| `FIREBASE_OWNER_UID` | Optional — only read by the one-time `scripts/migrate-firestore.ts` historical copy script. Any verified Firebase user can sign in to the API. |
 | `FRONTEND_ORIGINS` | The full Vercel origin, such as `https://your-app.vercel.app`. Separate multiple origins with commas and omit trailing slashes. Entries may use `*.vercel.app` to allow preview deployments. |
 | `ADMIN_EMAILS` | Comma-separated emails allowed to use the in-app Admin page and `/api/admin/*`, such as `you@company.com,ops@company.com`. Server-side only; admins are never granted from the browser. Leave empty to disable administration. |
 | `FIREBASE_SERVICE_ACCOUNT` | The whole service-account JSON key from Firebase Console → Project settings → Service accounts. Raw JSON or base64 of that JSON both work. Required for listing, creating, blocking, and deleting users; verifying sign-in tokens works without it. |
@@ -31,14 +31,25 @@ Frontend repository: https://github.com/zjutsublack-gif/pulse-flow-frontend
 
 Set the backend Railway variable `DATABASE_URL` to the private Postgres connection reference. The application creates its tables and indexes when it first accesses workspace storage. Firebase still authenticates users.
 
-Before enabling PostgreSQL in Vercel, copy the existing workspace. Run the migration from a trusted environment that can reach PostgreSQL and has Google Application Default Credentials with Firestore read access. Set `FIREBASE_PROJECT_ID`, `FIREBASE_OWNER_UID`, and `DATABASE_URL` there. Keep credentials out of Git and frontend configuration.
+### Inbox tables (separate from leads)
 
-1. Run `node scripts/migrate-firestore.ts` to preview source counts.
-2. Pause edits and sending, then run `node scripts/migrate-firestore.ts --apply` against an empty destination for this workspace. Interrupted copies can be retried while Firestore remains unchanged. The script preserves IDs, expands lead chunks into individual rows, checks destination counts, and leaves Firestore intact.
-3. Set `VITE_WORKSPACE_STORAGE=postgres` in Vercel production and redeploy. Check sign-in, lead counts, a test import, campaign settings, and inbox history before resuming sending. The default build keeps using Firestore until cutover.
-4. Firebase sign-in is retained. WhatsApp campaign timers still run in the signed-in browser tab.
+Inbox threads and messages live in dedicated tables — never in the leads table:
 
-Once PostgreSQL receives new writes, reconcile them before switching back to Firestore.
+| Table | Contents |
+| --- | --- |
+| `inbox_threads` | One row per conversation thread (`channel`, `recipient_identifier`, `recipient_digits`, `lead_id`, `unread_count`). |
+| `inbox_messages` | One row per message, keyed by `(uid, thread_id, id)`. |
+| `inbox_thread_index` | `(uid, channel, recipient_key) -> thread_id` fast lookup used to match inbound replies to their existing thread/lead. |
+
+Legacy `conversations` rows in `workspace_records` are migrated into these tables automatically on first boot after deploy. The frontend's existing `conversations` reads/writes are routed to the inbox tables transparently, so no frontend data migration is needed.
+
+Inbound WhatsApp replies are resolved server-side via `POST /api/inbox/resolve` (indexed thread/lead lookup + dedupe by external message id). WhatsApp LID-addressed messages (`...@lid`) are resolved to real phone numbers via `remoteJidAlt` / the LID mapping store; unresolved LIDs are kept as `<digits>@lid` thread keys and are never stored as fake phone numbers.
+
+Optional: set `GEMINI_MODEL` to override the AI model (default `gemini-2.5-flash`).
+
+Workspace storage is PostgreSQL-only. Firebase is used for authentication (ID-token verification) only — no workspace data is read from or written to Firestore. The old `VITE_WORKSPACE_STORAGE` switch has been removed from the frontend, so there is no cutover step: deploying the updated frontend and backend is sufficient. WhatsApp campaign timers run in the signed-in browser tab.
+
+`scripts/migrate-firestore.ts` is retained only as a one-time, manual historical-copy utility for moving an old Firestore workspace into PostgreSQL. It is never run automatically and is not needed for normal operation. If you still need it: run it from a trusted environment that can reach PostgreSQL and has Google Application Default Credentials with Firestore read access, with `FIREBASE_PROJECT_ID`, `FIREBASE_OWNER_UID`, and `DATABASE_URL` set. Preview counts with `node scripts/migrate-firestore.ts`, then copy with `--apply`. The script preserves IDs, expands old lead chunks into individual rows, checks destination counts, and leaves Firestore intact.
 
 ## Account administration
 

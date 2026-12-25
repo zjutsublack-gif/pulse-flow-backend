@@ -33,6 +33,8 @@ export interface WhatsAppSessionSnapshot {
 export interface InboundWhatsAppEvent {
   sessionId: string;
   fromPhoneE164: string;
+  /** True when only a WhatsApp LID (privacy id) could be resolved, not a phone number. */
+  unresolvedLid?: boolean;
   pushName: string;
   body: string;
   externalMessageId: string;
@@ -388,27 +390,61 @@ class WhatsAppManager {
         this.scheduleReconnect(cleanId);
       });
 
-      sock.ev.on('messages.upsert', (m) => {
+      sock.ev.on('messages.upsert', async (m) => {
         if (m.type !== 'notify') return;
         for (const msg of m.messages) {
           if (!msg.message || msg.key.fromMe) continue;
           const jid = msg.key.remoteJid || '';
-          if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
+          if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid === 'status@broadcast') continue;
 
           const body =
             msg.message.conversation ||
             msg.message.extendedTextMessage?.text ||
             msg.message.imageMessage?.caption ||
+            msg.message.documentWithCaptionMessage?.message?.documentMessage?.caption ||
             '';
           if (!body.trim()) continue;
 
-          const digits = jid.split('@')[0]?.replace(/\D/g, '') || '';
-          if (!digits) continue;
+          // WhatsApp increasingly addresses DMs by LID (e.g. 267692611264733@lid), a
+          // privacy id that is NOT a phone number. Blindly turning it into "+<digits>"
+          // produced garbage numbers (+267692611264733) that never matched the lead
+          // (+923214230067) and spawned a duplicate inbox thread. Prefer the phone JID
+          // Baileys supplies in remoteJidAlt, then the LID->PN mapping store.
+          let phoneDigits = '';
+          let unresolvedLid = false;
+          const isLidJid = jid.endsWith('@lid');
+          const altJid = (msg.key as { remoteJidAlt?: string }).remoteJidAlt || '';
+          if (altJid && altJid.endsWith('@s.whatsapp.net')) {
+            phoneDigits = altJid.split('@')[0]?.split(':')[0]?.replace(/\D/g, '') || '';
+          }
+          if (!phoneDigits && isLidJid) {
+            try {
+              const lidMapping = (sock as unknown as { signalRepository?: { lidMapping?: { getPNForLID?: (lid: string) => Promise<string | null> } } }).signalRepository?.lidMapping;
+              const pnJid = lidMapping?.getPNForLID ? await lidMapping.getPNForLID(jid) : null;
+              if (pnJid) phoneDigits = pnJid.split('@')[0]?.split(':')[0]?.replace(/\D/g, '') || '';
+            } catch {
+              // Mapping unavailable; fall through to the unresolved-LID path below.
+            }
+          }
+          if (!phoneDigits) {
+            if (isLidJid) {
+              // No phone number could be resolved. Keep the LID as a stable thread key
+              // (flagged unresolved) instead of inventing a fake phone number. The
+              // frontend matches by LID first, then falls back to push-name/lead match,
+              // and never overwrites a real phone with this value.
+              unresolvedLid = true;
+              phoneDigits = jid.split('@')[0]?.split(':')[0]?.replace(/\D/g, '') || '';
+            } else {
+              phoneDigits = jid.split('@')[0]?.split(':')[0]?.replace(/\D/g, '') || '';
+            }
+          }
+          if (!phoneDigits) continue;
 
           this.emitInboundMessage({
             sessionId: cleanId,
-            fromPhoneE164: `+${digits}`,
-            pushName: msg.pushName || `+${digits}`,
+            fromPhoneE164: `+${phoneDigits}`,
+            ...(unresolvedLid ? { unresolvedLid: true } : {}),
+            pushName: msg.pushName || `+${phoneDigits}`,
             body: body.trim(),
             externalMessageId: msg.key.id || `wa_${Date.now()}`,
             timestamp: new Date().toISOString(),
@@ -476,7 +512,10 @@ class WhatsAppManager {
       throw new Error(`Invalid recipient phone number: ${params.toPhoneE164}`);
     }
 
-    const jid = `${digits}@s.whatsapp.net`;
+    // LID recipients (unresolved) must be addressed by their LID JID, never as a phone.
+    const jid = params.toPhoneE164.trim().endsWith('@lid')
+      ? params.toPhoneE164.trim()
+      : `${digits}@s.whatsapp.net`;
     try {
       await sock.sendPresenceUpdate('composing', jid);
       await new Promise((r) => setTimeout(r, 450));

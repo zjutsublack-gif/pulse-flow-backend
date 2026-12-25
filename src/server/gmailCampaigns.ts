@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { campaignAccessToken, campaignPool, GmailGrantExpired } from './campaignOAuth.ts';
 import { sendGmailMessage } from './gmailService.ts';
+import { ensureInboxTables, normalizeRecipientKey, syncInboxIndex } from './workspaceStore.ts';
 
 const validAddress = (value: unknown): value is string =>
   typeof value === 'string' && /^[^\s<>,;@]+@[^\s<>,;@]+\.[^\s<>,;@]+$/.test(value) && value.length <= 254;
@@ -241,10 +242,17 @@ export async function dispatchGmailCampaigns(deliver = sendGmailMessage, accessT
 }
 
 async function recordConversation(client: any, uid: string, lead: any, log: any, stamp: { seconds: number }) {
-  const conversation = (await client.query(`
-    SELECT id,data FROM workspace_records WHERE uid=$1 AND collection='conversations'
-      AND data->>'channel'='GMAIL' AND lower(data->>'recipientIdentifier')=$2 LIMIT 1
+  await ensureInboxTables(client).catch(() => undefined);
+  let conversation = (await client.query(`
+    SELECT id,data FROM inbox_threads
+    WHERE uid=$1 AND channel='GMAIL' AND lower(recipient_identifier)=lower($2) LIMIT 1
   `, [uid,log.recipientIdentifier])).rows[0];
+  if (!conversation) {
+    conversation = (await client.query(`
+      SELECT id,data FROM workspace_records WHERE uid=$1 AND collection='conversations'
+        AND data->>'channel'='GMAIL' AND lower(data->>'recipientIdentifier')=$2 LIMIT 1
+    `, [uid,log.recipientIdentifier])).rows[0];
+  }
   const id = conversation?.id || randomUUID();
   const row = {
     ...conversation?.data,id,ownerId:uid,leadId:lead.id,leadName:lead.businessName,leadCategory:lead.category,
@@ -256,9 +264,14 @@ async function recordConversation(client: any, uid: string, lead: any, log: any,
     createdAt:conversation?.data.createdAt||stamp,updatedAt:stamp,
   };
   const messageId = randomUUID();
-  await client.query(`INSERT INTO workspace_records VALUES ($1,'conversations',$2,$3)
-    ON CONFLICT (uid,collection,id) DO UPDATE SET data=EXCLUDED.data`,[uid,id,row]);
-  await client.query('INSERT INTO workspace_records VALUES ($1,$2,$3,$4)',[uid,`conversations/${id}/messages`,messageId,{
+  await client.query(`
+    INSERT INTO inbox_threads (uid,id,data,channel,recipient_identifier,recipient_digits,lead_id,unread_count,updated_at)
+    VALUES ($1,$2,$3,'GMAIL',$4,$5,$6,$7,now())
+    ON CONFLICT (uid,id) DO UPDATE SET data=EXCLUDED.data, recipient_identifier=EXCLUDED.recipient_identifier,
+      recipient_digits=EXCLUDED.recipient_digits, lead_id=EXCLUDED.lead_id, unread_count=EXCLUDED.unread_count, updated_at=now()
+  `,[uid,id,row,log.recipientIdentifier,normalizeRecipientKey(log.recipientIdentifier),String(lead.id||''),Number(row.unreadCount)||0]);
+  await syncInboxIndex(client, uid, row).catch(() => undefined);
+  await client.query('INSERT INTO inbox_messages (uid,thread_id,id,data,created_at) VALUES ($1,$2,$3,$4,now())',[uid,id,messageId,{
     id:messageId,ownerId:uid,conversationId:id,direction:'OUTBOUND',channel:'GMAIL',
     senderIdentifier:log.senderIdentifier,subject:log.subject,body:log.messageBody,
     externalMessageId:log.externalMessageId,createdAt:stamp,updatedAt:stamp,
@@ -274,7 +287,7 @@ export function startGmailWorker() {
     void dispatchGmailCampaigns()
       .catch(() => console.error('Gmail campaign worker could not complete a polling cycle'))
       .finally(() => { busy = false; });
-  }, 500);
+  }, 1000);
   timer.unref();
 }
 

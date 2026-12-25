@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { workspacePool } from './workspaceStore.ts';
+import { ensureInboxTables, normalizeRecipientKey, syncInboxIndex, workspacePool } from './workspaceStore.ts';
 
 /**
  * WhatsApp campaigns are queued and sent by this process, never by the browser.
@@ -26,11 +26,15 @@ export async function waCampaignPool() {
     );
     CREATE INDEX IF NOT EXISTS wa_campaign_pending ON wa_campaign_jobs (uid, campaign_id, position)
       WHERE status = 'PENDING';
+    CREATE INDEX IF NOT EXISTS workspace_records_phone
+      ON workspace_records (uid, collection, (data->>'phoneE164'))
+      WHERE collection IN ('leads','leadChunks');
   `).catch((error) => {
     schema = undefined;
     throw error;
   });
   await schema;
+  await ensureInboxTables(pool);
   return pool;
 }
 
@@ -83,7 +87,7 @@ export async function startWhatsAppCampaign(uid: string, input: WhatsAppCampaign
     );
     if (!workspaceRows.rows[0].total) {
       throw new Error(
-        'Server-side sending needs the workspace in PostgreSQL. Move the workspace first, then set VITE_WORKSPACE_STORAGE=postgres.',
+        'No sender accounts found in the workspace. Add and connect a WhatsApp number in Accounts first.',
       );
     }
 
@@ -485,6 +489,60 @@ export async function dispatchWhatsAppCampaigns(deliver?: Deliver) {
 }
 
 async function recordWhatsAppConversation(
+  client: any,
+  uid: string,
+  lead: Record<string, any>,
+  log: Record<string, any>,
+  stamp: { seconds: number },
+) {
+  // Fast path: dedicated inbox index (one indexed lookup, no table scan).
+  const indexed = (await client.query(
+    `SELECT thread_id FROM inbox_thread_index WHERE uid=$1 AND channel='WHATSAPP' AND recipient_key=$2 LIMIT 1`,
+    [uid, normalizeRecipientKey(log.recipientIdentifier)],
+  )).rows[0];
+  let existing: any = indexed
+    ? (await client.query('SELECT id, data FROM inbox_threads WHERE uid=$1 AND id=$2', [uid, indexed.thread_id])).rows[0]
+    : undefined;
+  if (!existing) {
+    // Legacy fallback: raw digits against unmigrated conversation rows.
+    existing = (await client.query(`
+      SELECT id, data FROM workspace_records
+      WHERE uid=$1 AND collection='conversations' AND data->>'channel'='WHATSAPP'
+        AND regexp_replace(COALESCE(data->>'recipientIdentifier',''), '\D', '', 'g')=$2
+      LIMIT 1
+    `, [uid, phoneDigits(log.recipientIdentifier)])).rows[0];
+  }
+  const id = (existing?.id as string) || randomUUID();
+  const row = {
+    ...existing?.data, id, ownerId: uid, leadId: lead.id, leadName: lead.businessName,
+    leadCategory: lead.category || 'WhatsApp Contact', leadRating: lead.rating || 0,
+    leadReviews: lead.reviewCount || 0, leadHighlight: lead.reviewHighlight || '',
+    leadCity: lead.city || '', leadState: lead.state || '', leadTags: lead.tags || [],
+    channel: 'WHATSAPP', senderAccountId: log.senderAccountId,
+    senderIdentifier: log.senderIdentifier, recipientIdentifier: log.recipientIdentifier,
+    threadId: '', lastMessagePreview: String(log.messageBody).slice(0, 140),
+    unreadCount: Number(existing?.data?.unreadCount) || 0,
+    pipelineState: lead.pipelineState === 'NEW_LEAD' ? 'FOLLOW_UP' : lead.pipelineState,
+    createdAt: existing?.data?.createdAt || stamp, updatedAt: stamp,
+  };
+  await client.query(`
+    INSERT INTO inbox_threads (uid,id,data,channel,recipient_identifier,recipient_digits,lead_id,unread_count,updated_at)
+    VALUES ($1,$2,$3,'WHATSAPP',$4,$5,$6,$7,now())
+    ON CONFLICT (uid,id) DO UPDATE SET data=EXCLUDED.data, recipient_identifier=EXCLUDED.recipient_identifier,
+      recipient_digits=EXCLUDED.recipient_digits, lead_id=EXCLUDED.lead_id, unread_count=EXCLUDED.unread_count, updated_at=now()
+  `, [uid, id, row, row.recipientIdentifier, normalizeRecipientKey(row.recipientIdentifier), String(row.leadId || ''), Number(row.unreadCount) || 0]);
+  await syncInboxIndex(client, uid, row);
+
+  const messageId = randomUUID();
+  await client.query('INSERT INTO inbox_messages (uid,thread_id,id,data,created_at) VALUES ($1,$2,$3,$4,now())', [uid, id, messageId, {
+    id: messageId, ownerId: uid, conversationId: id, direction: 'OUTBOUND', channel: 'WHATSAPP',
+    senderIdentifier: log.senderIdentifier, subject: '', body: log.messageBody,
+    externalMessageId: log.externalMessageId, createdAt: stamp, updatedAt: stamp,
+  }]);
+  return;
+}
+
+async function recordWhatsAppConversationLegacy(
   client: any,
   uid: string,
   lead: Record<string, any>,

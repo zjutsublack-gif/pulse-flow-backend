@@ -27,6 +27,7 @@ import {
 import { verifyUser } from './ownerAuth.ts';
 import { allowedOrigin, allowsOrigin } from './origin.ts';
 import { AdminCredentialsError, hasAdminCredentials } from './firebaseAdmin.ts';
+import { resolveInboundWhatsApp } from './inboxResolve.ts';
 
 async function getWhatsappManager() {
   const { whatsappManager } = await import('./whatsappService.ts');
@@ -364,6 +365,39 @@ export function createApiApp(): Express {
       res.json(await mgr.sendMessage({ sessionId, toPhoneE164, text }));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'WhatsApp send failed' });
+    }
+  });
+
+  // Fast server-side inbox resolution: match an inbound reply to its lead/thread
+  // with indexed Postgres queries instead of scanning every lead in the browser.
+  // Falls back to 503 (not 400) when Postgres is unavailable so the frontend can
+  // use its local matcher without losing the message.
+  app.post('/api/inbox/resolve', async (req, res) => {
+    try {
+      const body = req.body as {
+        fromPhoneE164?: string; unresolvedLid?: boolean; pushName?: string;
+        body?: string; externalMessageId?: string; sessionId?: string;
+        senderAccountId?: string; senderIdentifier?: string;
+      };
+      if (!body?.fromPhoneE164 || !body?.body) {
+        res.status(400).json({ error: 'fromPhoneE164 and body are required.' });
+        return;
+      }
+      const result = await resolveInboundWhatsApp((res.locals.uid as string), {
+        fromPhoneE164: body.fromPhoneE164,
+        unresolvedLid: body.unresolvedLid,
+        pushName: body.pushName || body.fromPhoneE164,
+        body: body.body,
+        externalMessageId: body.externalMessageId || '',
+        sessionId: body.sessionId || '',
+        senderAccountId: body.senderAccountId,
+        senderIdentifier: body.senderIdentifier,
+      });
+      res.set('Cache-Control', 'no-store').json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Inbox resolve failed';
+      const unavailable = /PostgreSQL is not configured|ECONNREFUSED|connect/i.test(message);
+      res.status(unavailable ? 503 : 500).json({ error: message });
     }
   });
 

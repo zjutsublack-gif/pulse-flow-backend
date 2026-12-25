@@ -15,6 +15,32 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
+// 'gemini-4-hydrogen' (the previous value) is not a real model and every AI call
+// failed with 404. Use a current fast model; override with GEMINI_MODEL if needed.
+const AI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+const AI_TIMEOUT_MS = 20_000;
+
+async function generateJson(prompt: string, systemInstruction: string, schema: any) {
+  const ai = getAiClient();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+  try {
+    const response = await ai.models.generateContent({
+      model: AI_MODEL,
+      contents: prompt,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: schema,
+        abortSignal: controller.signal,
+      } as any,
+    });
+    return JSON.parse((response.text ?? '{}').trim());
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface LeadContextInput {
   businessName: string;
   category?: string;
@@ -45,7 +71,6 @@ export async function personalizeLeadOutreach(params: {
   missionPrompt: string;
   preferredChannel?: 'AUTO' | 'WHATSAPP' | 'GMAIL';
 }): Promise<PersonalizedOutreachResult> {
-  const ai = getAiClient();
   const { lead, missionPrompt, preferredChannel = 'AUTO' } = params;
 
   const hasWebsite = Boolean(lead.websiteClean && lead.websiteClean.trim().length > 0);
@@ -70,14 +95,9 @@ export async function personalizeLeadOutreach(params: {
     'Do not use generic fluff or placeholders like [Your Name] if avoidable; write clean ready-to-send copy.',
   ].join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      systemInstruction:
+  const parsed = await generateJson(prompt,
         'You are an expert B2B outbound sales copywriter specializing in local service businesses from Google Maps.',
-      responseMimeType: 'application/json',
-      responseSchema: {
+        {
         type: Type.OBJECT,
         properties: {
           recommendedChannel: {
@@ -102,11 +122,7 @@ export async function personalizeLeadOutreach(params: {
           },
         },
         required: ['recommendedChannel', 'subject', 'body', 'followUp', 'reasoning'],
-      },
-    },
-  });
-
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<PersonalizedOutreachResult>;
+        }) as Partial<PersonalizedOutreachResult>;
   const channel: 'WHATSAPP' | 'GMAIL' =
     preferredChannel === 'WHATSAPP'
       ? 'WHATSAPP'
@@ -134,24 +150,19 @@ export async function suggestInboxReplies(params: {
   channel: 'WHATSAPP' | 'GMAIL';
   messages: Array<{ direction: 'INBOUND' | 'OUTBOUND'; body: string }>;
 }): Promise<Array<{ label: string; text: string }>> {
-  const ai = getAiClient();
   const transcript = params.messages
     .slice(-8)
     .map((m) => `${m.direction === 'INBOUND' ? 'Lead' : 'You'}: ${m.body}`)
     .join('\n');
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: [
+  const parsed = await generateJson([
       `Business: ${params.leadName} (${params.leadCategory || 'Local Business'} in ${params.leadCity || 'Local'})`,
       `Channel: ${params.channel}`,
       `Recent Messages:\n${transcript}`,
       'Generate 3 distinct, natural one-tap replies: (1) Book Quick Call, (2) Share Value / Example, (3) Soft Clarification.',
     ].join('\n\n'),
-    config: {
-      systemInstruction: 'You write crisp, natural sales replies matched to the channel tone.',
-      responseMimeType: 'application/json',
-      responseSchema: {
+      'You write crisp, natural sales replies matched to the channel tone.',
+      {
         type: Type.OBJECT,
         properties: {
           replies: {
@@ -167,11 +178,7 @@ export async function suggestInboxReplies(params: {
           },
         },
         required: ['replies'],
-      },
-    },
-  });
-
-  const parsed = JSON.parse((response.text ?? '{"replies":[]}').trim()) as {
+      }) as {
     replies?: Array<{ label: string; text: string }>;
   };
   return (parsed.replies || []).slice(0, 3);
@@ -185,16 +192,10 @@ export async function classifyInboundReply(params: {
   recommendedState: 'INTERESTED' | 'REPLIED' | 'FOLLOW_UP';
   summary: string;
 }> {
-  const ai = getAiClient();
-
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `Business: ${params.businessName}\nInbound Message: "${params.messageBody}"`,
-    config: {
-      systemInstruction:
+  const parsed = await generateJson(
+    `Business: ${params.businessName}\nInbound Message: "${params.messageBody}"`,
         'Classify the inbound sales reply intent and recommend the CRM state (INTERESTED, REPLIED, or FOLLOW_UP).',
-      responseMimeType: 'application/json',
-      responseSchema: {
+        {
         type: Type.OBJECT,
         properties: {
           intent: {
@@ -210,11 +211,7 @@ export async function classifyInboundReply(params: {
           },
         },
         required: ['intent', 'recommendedState', 'summary'],
-      },
-    },
-  });
-
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        }) as {
     intent?: string;
     recommendedState?: string;
     summary?: string;
