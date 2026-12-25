@@ -128,6 +128,20 @@ export function createApiApp(): Express {
       res.status(403).json({ error: 'Origin is not authorized' });
       return;
     }
+    // ZeusScrape bridge: server-to-server calls to the lead-import endpoint
+    // carry X-Zeusscrape-Secret instead of a Pulse Flow ID token (different
+    // Firebase project). Let ONLY that one route through; the route handler
+    // itself timing-safe-checks the secret and resolves targetEmail to a uid.
+    // Every other /api route still requires a valid Pulse Flow token.
+    const isBridgeImport =
+      req.method === 'POST' &&
+      req.path === '/leads/import-scraped' &&
+      Boolean(req.get('X-Zeusscrape-Secret'));
+    if (isBridgeImport) {
+      res.locals.uid = '';
+      next();
+      return;
+    }
     void verifyUser(req.get('X-Firebase-ID-Token')).then((identity) => {
       if (!identity) {
         res.status(401).json({ error: 'Sign in to continue' });
