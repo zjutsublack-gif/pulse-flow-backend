@@ -28,6 +28,7 @@ import { verifyUser } from './ownerAuth.ts';
 import { allowedOrigin, allowsOrigin } from './origin.ts';
 import { AdminCredentialsError, hasAdminCredentials } from './firebaseAdmin.ts';
 import { resolveInboundWhatsApp } from './inboxResolve.ts';
+import { importScrapedLeads } from './leadImport.ts';
 
 async function getWhatsappManager() {
   const { whatsappManager } = await import('./whatsappService.ts');
@@ -209,6 +210,34 @@ export function createApiApp(): Express {
       if (!(error instanceof TypeError)) console.error('Workspace storage operation failed');
       res.status(error instanceof TypeError ? 400 : 503).json({
         error: error instanceof TypeError ? error.message : 'Workspace storage is unavailable',
+      });
+    }
+  });
+
+  /**
+   * Import leads from the ZeusScrape platform (or any client) into the
+   * signed-in user's Pulse Flow workspace. Same Firebase ID token as the
+   * rest of the API (`X-Firebase-ID-Token`); the uid always comes from the
+   * verified token. Body: { leads: ScrapedLead[], listName?, fileName?,
+   * excludeClosed?, deduplicate?, excludePreviouslyContacted? }
+   */
+  app.post('/api/leads/import-scraped', async (req, res) => {
+    const uid = res.locals.uid as string;
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const leads = Array.isArray(body.leads) ? body.leads : [];
+      const result = await importScrapedLeads(uid, leads as Array<Record<string, unknown>>, {
+        listName: typeof body.listName === 'string' ? body.listName : undefined,
+        fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+        excludeClosed: typeof body.excludeClosed === 'boolean' ? body.excludeClosed : undefined,
+        deduplicate: typeof body.deduplicate === 'boolean' ? body.deduplicate : undefined,
+        excludePreviouslyContacted: typeof body.excludePreviouslyContacted === 'boolean' ? body.excludePreviouslyContacted : undefined,
+      });
+      res.status(201).json({ ok: true, ...result });
+    } catch (error) {
+      if (!(error instanceof TypeError)) console.error('Lead import failed');
+      res.status(error instanceof TypeError ? 400 : 503).json({
+        error: error instanceof TypeError ? error.message : 'Lead import is unavailable',
       });
     }
   });
