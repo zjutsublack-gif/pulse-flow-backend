@@ -29,6 +29,39 @@ import { allowedOrigin, allowsOrigin } from './origin.ts';
 import { AdminCredentialsError, hasAdminCredentials } from './firebaseAdmin.ts';
 import { resolveInboundWhatsApp } from './inboxResolve.ts';
 import { importScrapedLeads } from './leadImport.ts';
+import { timingSafeEqual } from 'node:crypto';
+
+/**
+ * Server-to-server bridge for the ZeusScrape lead import.
+ *
+ * ZeusScrape (gm-repo-backend) runs on a DIFFERENT Firebase project
+ * (`gen-lang-client-0358480881`) than Pulse Flow (`pulseflow-firebase`), so
+ * a ZeusScrape ID token can never verify here. Instead, the ZeusScrape
+ * backend — which has already verified the user's token and confirmed the
+ * email — calls this endpoint with a shared secret
+ * (`ZEUSSCRAPE_IMPORT_SECRET`, same value on both Railway services) plus the
+ * user's verified email. We resolve that email to the Pulse Flow Firebase
+ * uid and import into that workspace. The secret is timing-safe compared,
+ * is required (no secret configured = bridge disabled), and the endpoint
+ * still only ever writes leads — no other workspace data.
+ */
+function bridgeSecretMatches(provided: string | undefined): boolean {
+  const expected = (process.env.ZEUSSCRAPE_IMPORT_SECRET || '').trim();
+  if (!expected || !provided) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+async function pulseUidForEmail(email: string): Promise<string | null> {
+  try {
+    const { adminAuth } = await import('./firebaseAdmin.ts');
+    const user = await adminAuth().getUserByEmail(email);
+    return user.uid;
+  } catch {
+    return null;
+  }
+}
 
 async function getWhatsappManager() {
   const { whatsappManager } = await import('./whatsappService.ts');
@@ -215,16 +248,43 @@ export function createApiApp(): Express {
   });
 
   /**
-   * Import leads from the ZeusScrape platform (or any client) into the
-   * signed-in user's Pulse Flow workspace. Same Firebase ID token as the
-   * rest of the API (`X-Firebase-ID-Token`); the uid always comes from the
-   * verified token. Body: { leads: ScrapedLead[], listName?, fileName?,
-   * excludeClosed?, deduplicate?, excludePreviouslyContacted? }
+   * Import leads from the ZeusScrape platform into a Pulse Flow workspace.
+   * Two auth modes:
+   *  1. Bridge (server-to-server): `X-Zeusscrape-Secret` header matching
+   *     ZEUSSCRAPE_IMPORT_SECRET + `targetEmail` in the body (the email the
+   *     ZeusScrape backend verified). Resolved to the Pulse Flow uid here.
+   *  2. Direct: the caller's own Pulse Flow Firebase ID token (the `/api`
+   *     middleware has already set res.locals.uid).
+   * Body: { leads: ScrapedLead[], listName?, fileName?, excludeClosed?,
+   * deduplicate?, excludePreviouslyContacted?, targetEmail? }
    */
   app.post('/api/leads/import-scraped', async (req, res) => {
-    const uid = res.locals.uid as string;
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      let uid = (res.locals.uid as string) || '';
+      const secret = req.get('X-Zeusscrape-Secret');
+      if (secret || body.targetEmail) {
+        if (!bridgeSecretMatches(secret)) {
+          res.status(401).json({ error: 'Invalid import bridge secret.' });
+          return;
+        }
+        const targetEmail = typeof body.targetEmail === 'string' ? body.targetEmail.trim().toLowerCase() : '';
+        if (!targetEmail) {
+          res.status(400).json({ error: 'targetEmail is required for bridge imports.' });
+          return;
+        }
+        uid = (await pulseUidForEmail(targetEmail)) || '';
+        if (!uid) {
+          res.status(404).json({
+            error: `No Pulse Flow account exists for ${targetEmail}. Sign up in Pulse Flow with the same email first.`,
+          });
+          return;
+        }
+      }
+      if (!uid) {
+        res.status(401).json({ error: 'Sign in to continue' });
+        return;
+      }
       const leads = Array.isArray(body.leads) ? body.leads : [];
       const result = await importScrapedLeads(uid, leads as Array<Record<string, unknown>>, {
         listName: typeof body.listName === 'string' ? body.listName : undefined,
