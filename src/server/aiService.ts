@@ -240,3 +240,24 @@ export async function classifyInboundReply(params: {
     summary: parsed.summary || 'Inbound reply classified.',
   };
 }
+
+export async function buildWorkflowDraftFromPrompt(params: { prompt: string }) {
+  const instructions = params.prompt.trim().slice(0, 4000);
+  if (!instructions) throw new Error('Describe the workflow you want to build');
+  const parsed = await generateJson(
+    `Create a concise workflow title and a practical, safe outreach mission from these instructions.\n\n${instructions}`,
+    'You design B2B lead outreach workflows. Preserve the user\'s intent, do not invent product claims, and return concise text only in the required JSON fields.',
+    {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, description: 'A clear workflow name, at most 80 characters.' },
+        aiMissionPrompt: { type: Type.STRING, description: 'An actionable outreach mission prompt for per-lead AI personalization.' },
+      },
+      required: ['name', 'aiMissionPrompt'],
+    },
+  ) as { name?: string; aiMissionPrompt?: string };
+  const name = String(parsed.name || '').trim().slice(0, 80);
+  const aiMissionPrompt = String(parsed.aiMissionPrompt || '').trim().slice(0, 2000);
+  if (!name || !aiMissionPrompt) throw new Error('AI did not return a complete workflow draft');
+  return { name, aiMissionPrompt };
+}
