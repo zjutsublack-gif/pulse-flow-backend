@@ -13,7 +13,9 @@ import {
   personalizeLeadOutreach,
   suggestInboxReplies,
   classifyInboundReply,
+  buildWorkflowDraftFromPrompt,
 } from './aiService.ts';
+import { listWorkflowRuns, setWorkflowRunStatus, startWorkflowRun, validateWorkflowGraph } from './workflowRuns.ts';
 import { sendGmailMessage, listGmailMessages } from './gmailService.ts';
 import {
   createAdminUser,
@@ -587,6 +589,83 @@ export function createApiApp(): Express {
       res.json(classification);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'AI classification error' });
+    }
+  });
+
+  app.post('/api/ai/build-workflow', async (req, res) => {
+    try {
+      const prompt = req.body?.prompt;
+      if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 4000) {
+        res.status(400).json({ error: 'prompt is required and must be 4000 characters or fewer' });
+        return;
+      }
+      const targetListId = req.body?.targetListId ?? 'ALL';
+      const targetTag = req.body?.targetTag ?? 'ALL';
+      if (typeof targetListId !== 'string' || targetListId.length > 128 || typeof targetTag !== 'string' || targetTag.length > 128) {
+        res.status(400).json({ error: 'targetListId and targetTag must be strings of at most 128 characters' });
+        return;
+      }
+      const generated = await buildWorkflowDraftFromPrompt({ prompt });
+      const draft = {
+        name: generated.name, mode: 'AI_AUTONOMOUS', status: 'DRAFT', aiMissionPrompt: generated.aiMissionPrompt,
+        nodes: [
+          { id: 'n_trigger', type: 'trigger_leads', title: 'Lead Source & Tag Filter', subtitle: 'Select list & target tags', x: 60, y: 170, config: { listId: targetListId, tag: targetTag } },
+          { id: 'n_guard', type: 'guard_exclusion', title: 'Exclusion & Dedupe Guard', subtitle: 'Check OutreachLog ledger', x: 270, y: 170, config: { excludeContacted: true } },
+          { id: 'n_ai', type: 'ai_personalizer', title: 'AI Brain / Personalizer', subtitle: 'Gemini AI per lead', x: 480, y: 170, config: {} },
+          { id: 'n_router', type: 'router_split', title: 'Channel Router', subtitle: 'Route by available contact', x: 690, y: 170, config: { strategy: 'AUTO' } },
+          { id: 'n_wa', type: 'whatsapp_sender', title: 'WhatsApp Sender', subtitle: 'Selected connected accounts', x: 910, y: 75, config: {} },
+          { id: 'n_gmail', type: 'gmail_sender', title: 'Gmail Sender', subtitle: 'Selected authorized accounts', x: 910, y: 265, config: {} },
+          { id: 'n_wait', type: 'wait_followup', title: 'Wait & Follow-Up', subtitle: 'Halt automatically on reply', x: 1130, y: 170, config: { waitDays: 3 } },
+          { id: 'n_crm', type: 'crm_sync', title: 'CRM & Inbox Sync', subtitle: 'Update lead state', x: 1340, y: 170, config: { nextState: 'FOLLOW_UP' } },
+        ],
+        edges: [
+          { id: 'e1', source: 'n_trigger', target: 'n_guard' }, { id: 'e2', source: 'n_guard', target: 'n_ai' },
+          { id: 'e3', source: 'n_ai', target: 'n_router' }, { id: 'e4', source: 'n_router', target: 'n_wa', label: 'Has Phone' },
+          { id: 'e5', source: 'n_router', target: 'n_gmail', label: 'Has Email' }, { id: 'e6', source: 'n_wa', target: 'n_wait' },
+          { id: 'e7', source: 'n_gmail', target: 'n_wait' }, { id: 'e8', source: 'n_wait', target: 'n_crm' },
+        ],
+        delayMinSec: 45, delayMaxSec: 120, excludeContacted: true, targetListId, targetTag,
+        selectedAccountIds: [], sendLimit: 25, emailsPerHour: 20, runsCount: 0,
+      };
+      validateWorkflowGraph(draft as any);
+      res.set('Cache-Control', 'no-store').json(draft);
+    } catch (err) {
+      res.status(503).json({ error: err instanceof Error ? err.message : 'AI workflow draft could not be created' });
+    }
+  });
+
+  app.post('/api/pipelines/:id/run', async (req, res) => {
+    try {
+      const run = await startWorkflowRun(res.locals.uid as string, req.params.id, req.body ?? {});
+      res.status(202).set('Cache-Control', 'no-store').json(run);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Pipeline run could not be queued';
+      const status = message === 'Pipeline not found' ? 404 : /PostgreSQL is not configured|ECONNREFUSED|connect/i.test(message) ? 503 : 400;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/pipelines/:id/status', async (req, res) => {
+    try {
+      if (typeof req.body?.runId !== 'string' || !req.body.runId) {
+        res.status(400).json({ error: 'runId is required' });
+        return;
+      }
+      const run = await setWorkflowRunStatus(res.locals.uid as string, req.params.id, req.body.runId, req.body.status);
+      res.set('Cache-Control', 'no-store').json(run);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Pipeline run status could not be changed';
+      res.status(message === 'Pipeline run not found' ? 404 : 400).json({ error: message });
+    }
+  });
+
+  app.get('/api/pipelines/runs', async (req, res) => {
+    try {
+      const pipelineId = typeof req.query.pipelineId === 'string' ? req.query.pipelineId : undefined;
+      const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      res.set('Cache-Control', 'no-store').json({ runs: await listWorkflowRuns(res.locals.uid as string, { pipelineId, limit }) });
+    } catch (err) {
+      res.status(503).json({ error: err instanceof Error ? err.message : 'Workflow runs could not load' });
     }
   });
 
