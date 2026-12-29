@@ -54,6 +54,7 @@ export interface WhatsAppCampaignInput {
   subjectTemplate?: string;
   bodyTemplate?: string;
   followUpTemplate?: string;
+  pacingMode?: 'FIXED_DELAY' | 'RATE_BASED';
   messagesPerHour?: number;
   delayMinSec?: number;
   delayMaxSec?: number;
@@ -72,8 +73,12 @@ export async function startWhatsAppCampaign(uid: string, input: WhatsAppCampaign
     throw new Error('Every WhatsApp message needs a body');
   }
 
-  const delayMinSec = clampInt(input.delayMinSec, 0, 3600, 20);
-  const delayMaxSec = Math.max(delayMinSec, clampInt(input.delayMaxSec, 0, 3600, Math.max(delayMinSec, 90)));
+  const pacingMode = input.pacingMode ?? 'FIXED_DELAY';
+  if (!['FIXED_DELAY', 'RATE_BASED'].includes(pacingMode)) throw new Error('Invalid campaign pacing mode');
+  const delayMinSec = pacingMode === 'RATE_BASED' ? 0 : clampInt(input.delayMinSec, 0, 3600, 20);
+  const delayMaxSec = pacingMode === 'RATE_BASED'
+    ? 0
+    : Math.max(delayMinSec, clampInt(input.delayMaxSec, 0, 3600, Math.max(delayMinSec, 90)));
   const messagesPerHour = clampInt(input.messagesPerHour, 1, 3600, 30);
   const sendLimit = Math.min(jobs.length, clampInt(input.sendLimit, 1, jobs.length, jobs.length));
 
@@ -134,7 +139,7 @@ export async function startWhatsAppCampaign(uid: string, input: WhatsAppCampaign
       targetListId: input.targetListId ?? '', targetTag: input.targetTag ?? '',
       selectedAccountIds: accounts.rows.map((row) => row.id),
       subjectTemplate: input.subjectTemplate ?? '', bodyTemplate: input.bodyTemplate ?? '',
-      followUpTemplate: input.followUpTemplate ?? '',
+      followUpTemplate: input.followUpTemplate ?? '', pacingMode,
       emailsPerHour: messagesPerHour, messagesPerHour,
       delayMinSec, delayMaxSec,
       totalAudience: Number(input.totalAudience) || jobs.length,
@@ -364,7 +369,9 @@ export async function dispatchWhatsAppCampaigns(deliver?: Deliver) {
       const sender = online.find((row) => row.id === preferredId)
         ?? [...online].sort((a, b) => a.sent - b.sent)[0];
       const jitter = minDelay + Math.round(Math.random() * Math.max(0, maxDelay - minDelay));
-      const pace = Math.max(perAccountInterval, jitter);
+      const pace = campaign.pacingMode === 'RATE_BASED'
+        ? Math.ceil(perAccountInterval / Math.max(1, candidates.length))
+        : Math.max(perAccountInterval, jitter);
 
       await client.query('BEGIN');
       const claim = await client.query(`
