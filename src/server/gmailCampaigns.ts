@@ -13,6 +13,8 @@ export async function startGmailCampaign(uid: string, input: any) {
       !Number.isFinite(input.delayMinSec) || input.delayMinSec < 0 || input.delayMinSec > 3600) {
     throw new Error('Invalid campaign schedule or audience');
   }
+  const pacingMode = input.pacingMode ?? 'FIXED_DELAY';
+  if (!['FIXED_DELAY', 'RATE_BASED'].includes(pacingMode)) throw new Error('Invalid campaign pacing mode');
   const db = await campaignPool();
   const client = await db.connect();
   try {
@@ -58,7 +60,9 @@ export async function startGmailCampaign(uid: string, input: any) {
       targetListId: input.targetListId, targetTag: input.targetTag,
       selectedAccountIds: accounts.rows.map(row => row.id),
       subjectTemplate: input.subjectTemplate, bodyTemplate: input.bodyTemplate, followUpTemplate: input.followUpTemplate,
-      emailsPerHour: input.emailsPerHour, delayMinSec: input.delayMinSec, delayMaxSec: input.delayMinSec,
+      pacingMode, emailsPerHour: input.emailsPerHour,
+      delayMinSec: pacingMode === 'RATE_BASED' ? 0 : input.delayMinSec,
+      delayMaxSec: pacingMode === 'RATE_BASED' ? 0 : input.delayMinSec,
       totalAudience: Number(input.audienceSize) || jobs.length, sendLimit: jobs.length,
       totalEligible: jobs.length, sentCount: 0, failedCount: 0, skippedCount: 0,
       excludedCount: (Number(input.excludedCount) || 0) + input.jobs.length - jobs.length,
@@ -164,7 +168,9 @@ export async function dispatchGmailCampaigns(deliver = sendGmailMessage, accessT
         continue;
       }
       const sender = available.find(row => row.due <= now);
-      const pace = Math.max(interval / available.length, campaign.delayMinSec * 1000);
+      const pace = campaign.pacingMode === 'RATE_BASED'
+        ? Math.ceil(interval / available.length)
+        : Math.max(interval / available.length, campaign.delayMinSec * 1000);
       if (!sender) {
         await client.query('UPDATE gmail_campaign_runs SET next_at=to_timestamp($3/1000.0) WHERE uid=$1 AND id=$2',
           [uid,id,Math.min(...available.map(row=>row.due))]);
